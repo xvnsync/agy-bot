@@ -1062,7 +1062,7 @@ async function sendMenuCard(ctx) {
 bot.start(sendMenuCard);
 bot.help(sendMenuCard);
 bot.command('menu', sendMenuCard);
-bot.command('status', async (ctx) => {
+async function sendStatusPanel(ctx) {
     const uctx = getContext(ctx);
     const ver = await agy.agyVersion().catch(() => ({
         ok: false
@@ -1175,7 +1175,8 @@ bot.command('status', async (ctx) => {
             parse_mode: 'Markdown'
         });
     }
-});
+}
+bot.command('status', sendStatusPanel);
 async function sendQuotaPanel(ctx) {
     const uctx = getContext(ctx);
     const wait = await replyRichPanel(ctx, noticePanel('⏳ Memeriksa Kuota…'));
@@ -1227,7 +1228,7 @@ async function sendQuotaPanel(ctx) {
 }
 
 bot.command('quota', async (ctx) => sendQuotaPanel(ctx));
-bot.command('models', async (ctx) => {
+async function sendModelsPanel(ctx) {
     const active = providers.getActivePublic();
     const panel = richPanel({
         title: '📊 Model Global Aktif',
@@ -1264,8 +1265,9 @@ bot.command('models', async (ctx) => {
         }
     }
     return replyRichPanel(ctx, panel);
-});
-bot.command('model', async (ctx) => {
+}
+bot.command('models', sendModelsPanel);
+async function handleModelCommand(ctx, modelArg) {
     if (!isOwner(ctx)) {
         return replyRichPanel(
             ctx,
@@ -1275,7 +1277,10 @@ bot.command('model', async (ctx) => {
             )
         );
     }
-    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const arg =
+        modelArg !== undefined
+            ? modelArg
+            : (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
     if (!arg) {
         const active = providers.getActivePublic();
         return replyRichPanel(
@@ -1309,7 +1314,8 @@ bot.command('model', async (ctx) => {
     } catch (error) {
         return safeReply(ctx, `⚠️ ${esc(error.message)}`);
     }
-});
+}
+bot.command('model', async (ctx) => handleModelCommand(ctx));
 bot.command('provider', async (ctx) => {
     if (!isOwner(ctx)) {
         return safeReply(ctx, '⛔ Pengelolaan AI provider hanya tersedia untuk owner.');
@@ -1845,7 +1851,7 @@ bot.command(['vercelauth', 'vcauth'], async (ctx) => {
         })
     );
 });
-bot.command(['new', 'clear', 'reset'], async (ctx) => {
+async function startNewSession(ctx) {
     const k = String(ctx.chat.id);
     const old = sessions[k] || {};
     sessions[k] = {
@@ -1860,8 +1866,9 @@ bot.command(['new', 'clear', 'reset'], async (ctx) => {
     };
     persist();
     return safeReply(ctx, '🧹 Riwayat percakapan telah dibersihkan. Memulai sesi baru.');
-});
-bot.command('skills', async (ctx) => {
+}
+bot.command(['new', 'clear', 'reset'], startNewSession);
+async function sendSkillsPanel(ctx) {
     const uctx = getContext(ctx);
     const r = await agy.listSkills(uctx);
     if (!r.ok) return safeReply(ctx, `⚠️ Gagal membaca skills: ${esc(r.error)}`);
@@ -1907,7 +1914,8 @@ bot.command('skills', async (ctx) => {
         ])
         .footer('Powered by XvnSynC - t.me/luyatiem');
     return sendRichPanel(ctx, menu.build());
-});
+}
+bot.command('skills', sendSkillsPanel);
 bot.command('skill', async (ctx) => {
     const uctx = getContext(ctx);
     const name = (ctx.message.text || '').split(/\s+/)[1]?.trim();
@@ -1934,9 +1942,12 @@ ${esc(r.content)}
         }
     );
 });
-bot.command(['addskills', 'addskill'], async (ctx) => {
+async function handleAddSkill(ctx, skillArg) {
     const uctx = getContext(ctx);
-    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const arg =
+        skillArg !== undefined
+            ? skillArg
+            : (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
     const chatId = String(ctx.chat.id);
     if (!arg) {
         chatSteps.set(chatId, 'awaiting_skill_repo');
@@ -1994,10 +2005,12 @@ Gunakan \`/skill <nama>\` untuk membaca instruksi, atau \`/skills\` untuk meliha
             parse_mode: 'Markdown'
         }
     );
-});
-bot.command(['rmskill', 'delskill'], async (ctx) => {
+}
+bot.command(['addskills', 'addskill'], async (ctx) => handleAddSkill(ctx));
+async function handleRemoveSkill(ctx, skillName) {
     const uctx = getContext(ctx);
-    const name = (ctx.message.text || '').split(/\s+/)[1]?.trim();
+    const name =
+        skillName !== undefined ? skillName : (ctx.message.text || '').split(/\s+/)[1]?.trim();
     if (!name)
         return safeReply(
             ctx,
@@ -2015,7 +2028,8 @@ Lihat daftar: /skills`,
     return safeReply(ctx, `🗑 Skill \`${esc(name)}\` berhasil dihapus.`, {
         parse_mode: 'Markdown'
     });
-});
+}
+bot.command(['rmskill', 'delskill'], async (ctx) => handleRemoveSkill(ctx));
 bot.command('plugin', async (ctx) => {
     const uctx = getContext(ctx);
     const parts = (ctx.message.text || '').split(/\s+/).slice(1);
@@ -2305,7 +2319,7 @@ function sendFilesPanel(ctx, dir, files, limit) {
         .footer('Powered by XvnSynC - t.me/luyatiem');
     return sendRichPanel(ctx, menu.build());
 }
-bot.command(['files', 'ls', 'workspace'], async (ctx) => {
+async function sendWorkspaceFiles(ctx) {
     const dir = wsDir(ctx.chat.id);
     const files = listFiles(dir);
     if (!files.length)
@@ -2318,7 +2332,8 @@ bot.command(['files', 'ls', 'workspace'], async (ctx) => {
             }
         );
     return sendFilesPanel(ctx, dir, files, 25);
-});
+}
+bot.command(['files', 'ls', 'workspace'], sendWorkspaceFiles);
 bot.command(['get', 'send', 'download'], async (ctx) => {
     const arg = (ctx.message.text || '')
         .split(/\s+/)
@@ -3351,7 +3366,7 @@ bot.command('login', async (ctx) => {
     return startLoginFlow(ctx, isForce);
 });
 bot.command(['addaccount', 'addacc'], async (ctx) => startLoginFlow(ctx, true));
-bot.command(['listaccount', 'listaccounts', 'accounts', 'accs'], async (ctx) => {
+async function sendAccountList(ctx) {
     const uctx = getContext(ctx);
     const accList = accounts.listAccounts(uctx);
     if (!accList.length) {
@@ -3393,7 +3408,8 @@ bot.command(['listaccount', 'listaccounts', 'accounts', 'accs'], async (ctx) => 
         'Ganti manual: <code>/switchaccount &lt;nomor|email&gt;</code> · Hapus akun: <code>/delaccount &lt;nomor|email&gt;</code>'
     );
     return replyRichPanel(ctx, builder);
-});
+}
+bot.command(['listaccount', 'listaccounts', 'accounts', 'accs'], sendAccountList);
 bot.command(['switchaccount', 'switchacc'], async (ctx) => {
     const uctx = getContext(ctx);
     const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
@@ -4178,6 +4194,129 @@ bot.on(
     ['document', 'photo', 'video', 'animation', 'audio', 'voice', 'video_note', 'sticker'],
     handleFileMessage
 );
+function detectNaturalIntent(text) {
+    const lower = text.toLowerCase().trim();
+    const words = lower.split(/\s+/).filter(Boolean);
+    const hasUrl = /https?:\/\/\S+/.test(lower);
+    const githubUrl = text.match(/https?:\/\/github\.com\/[^\s]+/i);
+    if (/\b(install|tambah|pasang|add)\b.*\bskill/.test(lower) && githubUrl) {
+        return { intent: 'addskill', arg: githubUrl[0] };
+    }
+    if (hasUrl) return null;
+    const broadcastMatch = text.match(/^broadcast\b[:\s]+([\s\S]+)$/i);
+    if (broadcastMatch) {
+        return { intent: 'broadcast', arg: broadcastMatch[1].trim() };
+    }
+    if (/^broadcast$/i.test(lower)) {
+        return { intent: 'broadcast', arg: '' };
+    }
+    if (
+        /\b(backup|back up|bekap)\b/.test(lower) &&
+        /(script|bot|file|zip|kirim|buat|bikin|tolong|coba|dulu|sekarang)/.test(lower)
+    ) {
+        return { intent: 'backup' };
+    }
+    const removeSkillMatch = lower.match(/^(?:hapus|remove|delete)\s+skill\s+([a-z0-9_-]+)$/);
+    if (removeSkillMatch) {
+        return { intent: 'rmskill', arg: removeSkillMatch[1] };
+    }
+    const modelMatch = text.match(/^(?:ganti|ubah|set)\s+model\s+(?:ke|jadi)\s+(\S+)$/i);
+    if (modelMatch) {
+        return { intent: 'model', arg: modelMatch[1] };
+    }
+    if (words.length > 8) return null;
+    if (/\b(tambah|add)\s+akun\b/.test(lower) || /^login(\s+akun)?$/.test(lower)) {
+        return { intent: 'addaccount' };
+    }
+    if (
+        /\b(kuota|quota)\b/.test(lower) &&
+        /(cek|lihat|liat|tampil|berapa|sisa|^kuota$|^quota$)/.test(lower)
+    ) {
+        return { intent: 'quota' };
+    }
+    if (
+        /\b(daftar|list|lihat|liat|tampil\w*)\s+akun\b/.test(lower) ||
+        /^akun\s+(saya|ku)$/.test(lower)
+    ) {
+        return { intent: 'accounts' };
+    }
+    if (/\bstatus\b/.test(lower) && /(bot|akun|sesi|tampil|cek|lihat|liat|^status$)/.test(lower)) {
+        return { intent: 'status' };
+    }
+    if (/\b(panel|menu)\s+owner\b/.test(lower)) {
+        return { intent: 'owner' };
+    }
+    if (
+        /^(menu|start|mulai|buka menu|tampilkan menu|tampilin menu|lihat|liat menu|menu utama)$/.test(
+            lower
+        )
+    ) {
+        return { intent: 'menu' };
+    }
+    if (/\b(sesi baru|chat baru|reset chat|mulai baru|clear chat|bersihkan chat)\b/.test(lower)) {
+        return { intent: 'new' };
+    }
+    if (
+        /\b(file|workspace)\b/.test(lower) &&
+        /(lihat|liat|tampil|daftar|cek|^files$|^workspace$)/.test(lower)
+    ) {
+        return { intent: 'files' };
+    }
+    if (/\bmodel\b/.test(lower) && /(daftar|list|lihat|liat|tampil|ganti|cek)/.test(lower)) {
+        return { intent: 'models' };
+    }
+    if (/\bskill/.test(lower) && /(daftar|list|apa aja|lihat|liat|tampil|cek)/.test(lower)) {
+        return { intent: 'skills' };
+    }
+    return null;
+}
+
+async function routeNaturalIntent(ctx, text) {
+    const detected = detectNaturalIntent(text);
+    if (!detected) return false;
+    if (detected.intent === 'backup') {
+        if (!isOwner(ctx)) return false;
+        await sendBackup(ctx);
+        return true;
+    }
+    if (detected.intent === 'broadcast') {
+        if (!isOwner(ctx)) {
+            await safeReply(ctx, '⛔ Perintah ini khusus untuk Owner.');
+            return true;
+        }
+        if (!detected.arg) {
+            chatSteps.set(String(ctx.chat.id), 'awaiting_broadcast');
+            await replyRichPanel(
+                ctx,
+                richPanel({
+                    title: '📢 Kirim Pesan Broadcast',
+                    intro: 'Silakan kirimkan teks atau media yang ingin di-broadcast ke semua pengguna bot.',
+                    items: ['Ketik <code>/cancel</code> untuk membatalkan.'],
+                    buttons: [[{ text: '❌ Batal', callbackData: 'cancel_step', style: 'danger' }]]
+                })
+            );
+            return true;
+        }
+        await executeBroadcast(ctx, detected.arg);
+        return true;
+    }
+    if (detected.intent === 'quota') await sendQuotaPanel(ctx);
+    else if (detected.intent === 'status') await sendStatusPanel(ctx);
+    else if (detected.intent === 'menu') await sendMenuCard(ctx);
+    else if (detected.intent === 'owner') await sendOwnerPanel(ctx);
+    else if (detected.intent === 'files') await sendWorkspaceFiles(ctx);
+    else if (detected.intent === 'new') await startNewSession(ctx);
+    else if (detected.intent === 'models') await sendModelsPanel(ctx);
+    else if (detected.intent === 'model') await handleModelCommand(ctx, detected.arg);
+    else if (detected.intent === 'addaccount') await startLoginFlow(ctx, true);
+    else if (detected.intent === 'accounts') await sendAccountList(ctx);
+    else if (detected.intent === 'skills') await sendSkillsPanel(ctx);
+    else if (detected.intent === 'addskill') await handleAddSkill(ctx, detected.arg);
+    else if (detected.intent === 'rmskill') await handleRemoveSkill(ctx, detected.arg);
+    else return false;
+    return true;
+}
+
 bot.on('text', async (ctx, next) => {
     const chatId = String(ctx.chat.id);
     const uctx = getContext(ctx);
@@ -4502,13 +4641,11 @@ Kuota: ${esc(String(q.error || res.out).slice(0, 800))}`,
         }
     }
     if (!trimmed.startsWith('/')) {
-        const lowerText = trimmed.toLowerCase();
-        const wantsBackup =
-            /\b(backup|back up|bekap)\b/.test(lowerText) &&
-            /(script|bot|file|zip|kirim|buat|bikin|tolong|coba|dulu|sekarang)/.test(lowerText);
-        if (wantsBackup && isOwner(ctx)) {
-            return sendBackup(ctx);
-        }
+        const handled = await routeNaturalIntent(ctx, trimmed).catch((err) => {
+            logger.error('[routeNaturalIntent error]', err);
+            return false;
+        });
+        if (handled) return;
         handleAgyRequest(ctx, trimmed).catch((err) =>
             logger.error('[handleAgyRequest error]', err)
         );
