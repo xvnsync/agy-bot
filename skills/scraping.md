@@ -74,6 +74,7 @@ module.exports = {
 
 - Dilarang `module.exports = scrapeExample` dan dilarang `exports.scrapeExample = ...`.
 - Fungsi utama harus reusable. Kalau user minta menu CLI interaktif (readline), buat alurnya: input hanya yang dibutuhkan, scan dulu sampai tahu totalnya, tampilkan halaman pertama, tanya halaman berikutnya hanya kalau memang masih ada. Jangan tampilkan menu offset/limit di depan sebelum total diketahui. Menu CLI hanya kalau diminta atau memang pola scraper-nya begitu — fungsi export tetap harus bisa dipakai tanpa menu.
+- **CLI/console log keren (wajib untuk scraper yang dijalankan langsung)**: pakai pola UI ANSI persis gaya ini — constant `CREATOR`, `SOURCE`/`BASE_URL`, timeout constant; object `UI` (dim/white/gray/blue/green/yellow/red/cyan/purple/bold pakai escape `\x1b[..m`), `TAG_COLORS` (INIT cyan, INPUT blue, FETCH yellow, PARSE purple, RESULT green, ERROR red), `writeLog(category, message, symbol)` format ` │ TAG    ✓ pesan`, `showHeader(title)` box `┌─...─┐ │ JUDUL │ └─...─┘` lebar 62, dan untuk scraper bermenu `showDivider(label)` + `SCRAPER_MENU` object (`{ '1': 'Path File', '2': 'URL Image' }`) ditampilkan 2 kolom `[1] Nama`. Alur main: `showHeader` → log INIT ✓ → prompt `[ ? ] Label :` (readline) → log INPUT target → log FETCH/PARSE selama proses (fungsi inti menerima callback `onProgress(tag, msg, sym)`) → log RESULT `Selesai dalam <ms> ms` → `[ RESPONSE API ]` + `JSON.stringify({ creator: CREATOR, status: true, source: SOURCE, result }, null, 4)`. Error: log ERROR ✗ + RESPONSE API `status: false` + `message`, `process.exitCode = 1`. Fungsi export tetap reusable tanpa CLI (CLI hanya jalan saat file dieksekusi langsung / di blok main).
 - Setiap result ada `const creator = "XvnSynC - t.me/luyatiem";` — satu constant per file, jangan didefinisikan ulang per fungsi.
 - Pakai async/await, validasi input, error handling, dependency seperlunya.
 - Validasi dan sanitasi semua input eksternal (URL, query, cursor pagination, options) sebelum dipakai. URL rusak, tipe salah, nilai di luar rentang → kembalikan `status: false` dengan pesan jelas, bukan throw tidak tertangkap.
@@ -267,7 +268,18 @@ Retry policy:
 
 Kalau work, kirim dalam satu pesan:
 
-1. Penjelasan singkat (sumber data yang dipakai, batas yang tidak bisa diambil kalau ada).
+1. Share text persis format ini (isi Name/Category/Base sesuai scraper-nya), lalu penjelasan singkat kalau perlu (sumber data, batas yang tidak bisa diambil):
+
+```
+/**
+❉ Name   : <Nama Scraper>
+❉ Creator : XvnSynC - t.me/luyatiem
+❉ Category : <kategori, misal Downloader/Music/Stalker/Tools/AI/Search/Anime>
+❉ Base    : <base url situs>
+❉ Sumber  : https://whatsapp.com/channel/0029VbEGQYwFMqrOXqPPdz3W
+❉ Note : Error? fix sendiri
+**/
+```
 2. **Result JSON ASLI** dari hasil tes kamu — realtime, lengkap, bukan contoh karangan dan bukan ringkasan dengan URL dipotong.
 3. Code-nya: pendek (≤ ±3500 karakter) kirim dalam rich code block; panjang simpan sebagai file `.js` di workspace (bot otomatis mengirim file workspace baru ke Telegram) dan sebutkan nama file-nya.
 
