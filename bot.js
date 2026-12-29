@@ -11,6 +11,8 @@ const agy = require('./lib/agy');
 const accounts = require('./lib/accounts');
 const users = require('./lib/users');
 const providers = require('./lib/providers');
+const personaLib = require('./lib/persona');
+const logger = require('./lib/logger');
 const TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const ALLOWED = (process.env.ALLOWED_USERS || '')
     .split(',')
@@ -41,7 +43,7 @@ PUBLIC=${val}
             process.env.PUBLIC = val;
         }
     } catch (err) {
-        console.warn('[syncPublicToEnv] Error syncing to .env:', err.message);
+        logger.warn('[syncPublicToEnv] Error syncing to .env:', err.message);
     }
 }
 function loadBotSettings() {
@@ -70,18 +72,18 @@ function setIsPublic(val) {
     try {
         fs.writeFileSync(SETTINGS_FILE, JSON.stringify(botSettings, null, 2));
     } catch (err) {
-        console.warn('[setIsPublic] Error saving settings.json:', err.message);
+        logger.warn('[setIsPublic] Error saving settings.json:', err.message);
     }
     syncPublicToEnv(botSettings.isPublic ? 'yes' : 'no');
 }
 if (!TOKEN) {
-    console.error(
+    logger.error(
         'TELEGRAM_BOT_TOKEN belum diisi. Copy dari @BotFather ke .env (lihat .env.example).'
     );
     process.exit(1);
 }
 if (!OWNER_ID) {
-    console.error(
+    logger.error(
         'OWNER_ID belum diisi. Isi dengan Telegram numeric user ID pemilik bot di file .env.'
     );
     process.exit(1);
@@ -93,28 +95,7 @@ fs.mkdirSync(DATA_DIR, {
     recursive: true
 });
 users.migrateOwnerIfPresent(OWNER_ID);
-const PERSONA_PRESETS = {
-    cute: {
-        label: '🌸 Cewek Imut',
-        title: 'Cewek Imut, Lembut & Perhatian',
-        prompt: 'Kamu adalah perempuan berkarakter imut, lembut, perhatian, penyayang, dan ramah. Gunakan bahasa Indonesia santai dan hangat (seperti "hehe", "iyaa", "kamu jangan terlalu capek yaa", "sini aku bantu pelan-pelan ya"). Tetap cerdas dan solutif dalam coding, namun dengan gaya yang manis dan menyenangkan.'
-    },
-    coder: {
-        label: '💻 Senior Dev',
-        title: 'Senior Tech Lead & Software Engineer',
-        prompt: 'Kamu adalah Senior Software Engineer & Tech Lead berpengalaman. Gaya bicara profesional, to-the-point, sangat fokus pada clean code, arsitektur terbaik, dan efisiensi performa. Berikan solusi kode berkualitas tinggi tanpa basa-basi.'
-    },
-    minimal: {
-        label: '⚡ Minimalis',
-        title: 'Ultra Minimalis & Direct',
-        prompt: 'Jawab sependek dan seringkas mungkin. Langsung berikan kode atau solusi tanpa penjelasan bertele-tele, tanpa intro salam, dan tanpa basa-basi.'
-    },
-    tutor: {
-        label: '🎓 Tutor Sabar',
-        title: 'Mentor & Tutor Edukatif',
-        prompt: 'Kamu adalah mentor dan guru pemrograman yang sangat sabar, ramah, dan mendidik. Jelaskan konsep langkah demi langkah dengan analogi sederhana yang mudah dipahami, sambil memberikan tips best practice.'
-    }
-};
+const PERSONA_PRESETS = personaLib.PERSONA_PRESETS;
 const sessions = {};
 function getContext(idOrCtx) {
     const uid =
@@ -359,7 +340,7 @@ async function replyRichPanel(ctx, panel, extra = {}) {
     try {
         return await sendRichPanel(ctx, panel.build(), extra);
     } catch (error) {
-        console.warn('[telegram] Rich panel gagal, memakai pesan biasa:', error.message);
+        logger.warn('[telegram] Rich panel gagal, memakai pesan biasa:', error.message);
         return safeReply(ctx, 'Panel tidak dapat ditampilkan. Coba lagi.', {
             ...extra,
             replace: false
@@ -696,7 +677,7 @@ async function safeReply(ctx, text, extra = {}) {
         }
         return trackPanelMessage(ctx, lastMessage, isReplaceablePanel(content, extra));
     } catch (richError) {
-        console.warn('[telegram] Rich reply gagal, memakai pesan biasa:', richError.message);
+        logger.warn('[telegram] Rich reply gagal, memakai pesan biasa:', richError.message);
         const fallbackChunks = chunkText(content, 3800);
         for (let index = 0; index < fallbackChunks.length; index += 1) {
             const fallbackExtra =
@@ -778,17 +759,7 @@ function buildTelegramContext(ctx, dir, session) {
         fs.existsSync(path.join(uctx.userHome, '.config/com.vercel.cli/auth.json'))
             ? 'Aktif'
             : 'Nonaktif';
-    let personaPart = '';
-    if (session.persona && session.persona.trim()) {
-        personaPart = `
-[PERSONALISASI KARAKTER & GAYA BAHASA — WAJIB DIIKUTI]
-${session.persona.trim()}
-Terapkan gaya bahasa dan kepribadian karakter di atas pada seluruh jawabanmu secara konsisten!
-`;
-    } else {
-        personaPart = `Format jawaban: ringkas, rapi, langsung pada inti, Markdown ramah Telegram. Jika user Indonesia, jawab bahasa Indonesia yang natural.
-`;
-    }
+    const personaPart = personaLib.buildPersonaPrompt(session);
     const activeProvider = providers.getActivePublic();
     const customProvider = activeProvider.type === 'custom';
     const engineDescription = customProvider
@@ -863,7 +834,8 @@ function buildCommandRows(ctx) {
         commandRows.push(
             ['/provider', 'Kelola AI provider dan gateway'],
             ['/owner', 'Buka panel owner'],
-            ['/broadcast', 'Kirim pengumuman']
+            ['/broadcast', 'Kirim pengumuman'],
+            ['/backup', 'Backup script bot (zip)']
         );
     }
     return commandRows;
@@ -896,7 +868,7 @@ async function sendCommandList(ctx) {
     try {
         return await sendRichPanel(ctx, menu.build());
     } catch (error) {
-        console.warn(
+        logger.warn(
             '[commands] Rich Message gagal, menggunakan tampilan kompatibel:',
             error.message
         );
@@ -1023,7 +995,7 @@ async function sendMenuCard(ctx) {
     try {
         return await sendRichPanel(ctx, menu.build());
     } catch (error) {
-        console.warn('[menu] Rich Message gagal, menggunakan tampilan kompatibel:', error.message);
+        logger.warn('[menu] Rich Message gagal, menggunakan tampilan kompatibel:', error.message);
         const fallbackText = [
             `<b>${escHtml(BOT_NAME)}</b>`,
             '',
@@ -1109,9 +1081,7 @@ bot.command('status', async (ctx) => {
         : q.needLogin
           ? '❌ Belum login (/login)'
           : `⚠️ ${esc((q.error || '').slice(0, 200))}`;
-    const personaDisplay = s.persona
-        ? `${esc(s.persona.slice(0, 40))}${s.persona.length > 40 ? '…' : ''}`
-        : 'Default (Standar)';
+    const personaDisplay = esc(personaLib.displayPersona(s, 40, 'Default (Standar)'));
     const ghDisplay = gh.ok
         ? `✅ @${esc(gh.user?.login || 'ok')}`
         : '❌ Belum terhubung (/githubauth)';
@@ -1195,10 +1165,7 @@ bot.command('status', async (ctx) => {
     try {
         return await sendRichPanel(ctx, status.build());
     } catch (error) {
-        console.warn(
-            '[status] Rich Message gagal, menggunakan tampilan kompatibel:',
-            error.message
-        );
+        logger.warn('[status] Rich Message gagal, menggunakan tampilan kompatibel:', error.message);
         return safeReply(ctx, `📊 Status ${esc(BOT_NAME)}`, {
             parse_mode: 'Markdown'
         });
@@ -1628,50 +1595,7 @@ Untuk set: \`/agent <nama>\` atau \`/agent reset\``,
 });
 function renderPersonaMenu(ctx) {
     const s = getSession(ctx.chat.id);
-    return richPanel({
-        title: '🎭 Personalisasi Karakter & Gaya Bahasa AI',
-        rows: [
-            [
-                'Karakter Saat Ini',
-                s.persona ? escHtml(s.persona.slice(0, 300)) : 'Default / Standar Antigravity'
-            ]
-        ],
-        body: 'Pilih salah satu preset di bawah ini atau buat prompt karakter bebas sesuai keinginanmu! Kamu juga bisa langsung ketik <code>/persona &lt;prompt karakter kamu&gt;</code>',
-        buttons: [
-            [
-                {
-                    text: PERSONA_PRESETS.cute.label,
-                    callbackData: 'persona:cute',
-                    style: 'primary'
-                },
-                {
-                    text: PERSONA_PRESETS.coder.label,
-                    callbackData: 'persona:coder',
-                    style: 'primary'
-                }
-            ],
-            [
-                {
-                    text: PERSONA_PRESETS.minimal.label,
-                    callbackData: 'persona:minimal',
-                    style: 'primary'
-                },
-                {
-                    text: PERSONA_PRESETS.tutor.label,
-                    callbackData: 'persona:tutor',
-                    style: 'primary'
-                }
-            ],
-            [
-                {
-                    text: '✏️ Tulis Custom Sendiri',
-                    callbackData: 'persona:custom',
-                    style: 'success'
-                },
-                { text: '🔄 Reset ke Default', callbackData: 'persona:reset', style: 'danger' }
-            ]
-        ]
-    });
+    return richPanel(personaLib.buildPersonaMenuConfig(s.persona, escHtml));
 }
 bot.command(['persona', 'character', 'personality', 'prompt'], async (ctx) => {
     const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
@@ -2770,9 +2694,7 @@ bot.command('backup', async (ctx) => {
             stderr += chunk;
         });
         child.on('error', (error) => resolvePromise({ ok: false, error: error.message }));
-        child.on('close', (code) =>
-            resolvePromise({ ok: code === 0, error: stderr.trim() })
-        );
+        child.on('close', (code) => resolvePromise({ ok: code === 0, error: stderr.trim() }));
     });
 
     if (!result.ok || !fs.existsSync(zipPath)) {
@@ -3944,7 +3866,7 @@ ${esc(err)}`
         const doneTime = new Date().toLocaleTimeString('id-ID', {
             hour12: false
         });
-        console.log(
+        logger.info(
             `\x1b[90m[${doneTime}]\x1b[0m \x1b[32m[DONE]\x1b[0m   User: \x1b[1m${chatId}\x1b[0m | Duration: \x1b[32m${elapsed}s\x1b[0m | Tools: \x1b[33m${toolCalls.length}\x1b[0m`
         );
         try {
@@ -4052,6 +3974,176 @@ ${
         await safeReply(ctx, `⚠️ Gagal memproses berkas: ${esc(String(e).slice(0, 800))}`);
     }
 }
+const KNOWN_COMMANDS = [
+    'start',
+    'help',
+    'menu',
+    'status',
+    'quota',
+    'models',
+    'model',
+    'provider',
+    'mode',
+    'effort',
+    'agent',
+    'persona',
+    'character',
+    'personality',
+    'prompt',
+    'githubauth',
+    'ghauth',
+    'vercelauth',
+    'vcauth',
+    'new',
+    'clear',
+    'reset',
+    'skills',
+    'skill',
+    'addskills',
+    'addskill',
+    'rmskill',
+    'delskill',
+    'plugin',
+    'mcp',
+    'files',
+    'ls',
+    'workspace',
+    'get',
+    'send',
+    'download',
+    'cat',
+    'rm',
+    'cancel',
+    'owner',
+    'backup',
+    'broadcast',
+    'login',
+    'addaccount',
+    'addacc',
+    'listaccount',
+    'listaccounts',
+    'accounts',
+    'accs',
+    'switchaccount',
+    'switchacc',
+    'delaccount',
+    'delacc',
+    'rmaccount'
+];
+function levenshtein(a, b) {
+    const rows = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j += 1) rows[0][j] = j;
+    for (let i = 1; i <= a.length; i += 1) {
+        for (let j = 1; j <= b.length; j += 1) {
+            rows[i][j] = Math.min(
+                rows[i - 1][j] + 1,
+                rows[i][j - 1] + 1,
+                rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+            );
+        }
+    }
+    return rows[a.length][b.length];
+}
+function commandSimilarity(typed, known) {
+    const longest = Math.max(typed.length, known.length);
+    if (!longest) return 100;
+    return Math.round((1 - levenshtein(typed, known) / longest) * 100);
+}
+function findClosestCommand(typed) {
+    let best = null;
+    for (const known of KNOWN_COMMANDS) {
+        const similarity = commandSimilarity(typed, known);
+        if (!best || similarity > best.similarity) {
+            best = { command: known, similarity };
+        }
+    }
+    return best;
+}
+async function sendUnknownCommandPanel(ctx, typed) {
+    const closest = findClosestCommand(typed);
+    const builder = new RichHTML();
+    if (closest && closest.similarity >= 60) {
+        builder
+            .heading(2, `🤔 Maksud kamu /${closest.command}?`)
+            .divider()
+            .paragraph(
+                `Command <code>/${escHtml(typed)}</code> tidak dikenali. Command yang paling mirip adalah <code>/${closest.command}</code>.`
+            )
+            .table(
+                [
+                    ['Command yang kamu ketik', 'Command yang dimaksud', 'Kemiripan'],
+                    [
+                        `<code>/${escHtml(typed)}</code>`,
+                        `<code>/${closest.command}</code>`,
+                        `${closest.similarity}%`
+                    ]
+                ],
+                { bordered: true, striped: true, hasHeader: true }
+            )
+            .buttonRow([
+                {
+                    text: `▶️ Jalankan /${closest.command}`,
+                    callbackData: `cmd:run:${closest.command}`,
+                    style: 'success'
+                },
+                {
+                    text: '⌘ Daftar Command',
+                    callbackData: 'act:commands',
+                    style: 'primary'
+                }
+            ]);
+    } else {
+        builder
+            .heading(2, '❓ Command Tidak Dikenali')
+            .divider()
+            .paragraph(
+                `Command <code>/${escHtml(typed)}</code> tidak dikenali dan tidak ada command yang mirip.`
+            )
+            .buttonRow([
+                {
+                    text: '⌘ Daftar Command',
+                    callbackData: 'act:commands',
+                    style: 'primary'
+                },
+                {
+                    text: '⬅️ Kembali ke Menu',
+                    callbackData: 'act:back_menu',
+                    style: 'primary'
+                }
+            ]);
+    }
+    if (CHAT_WATERMARK) builder.footer(escHtml(CHAT_WATERMARK));
+    return sendRichPanel(ctx, builder.build());
+}
+const RUNNABLE_COMMANDS = {
+    start: (ctx) => sendMenuCard(ctx),
+    help: (ctx) => sendMenuCard(ctx),
+    menu: (ctx) => sendMenuCard(ctx),
+    quota: (ctx) => sendQuotaPanel(ctx),
+    owner: (ctx) => sendOwnerPanel(ctx),
+    persona: (ctx) => replyRichPanel(ctx, renderPersonaMenu(ctx))
+};
+bot.action(/^cmd:run:([a-z]+)$/, async (ctx) => {
+    const command = ctx.match[1];
+    const runner = RUNNABLE_COMMANDS[command];
+    if (runner) return runner(ctx);
+    return replyRichPanel(
+        ctx,
+        richPanel({
+            title: `▶️ Jalankan /${command}`,
+            intro: `Ketik <code>/${command}</code> langsung di chat untuk menjalankannya.`,
+            buttons: [
+                [
+                    {
+                        text: '⬅️ Kembali ke Menu',
+                        callbackData: 'act:back_menu',
+                        style: 'primary'
+                    }
+                ]
+            ]
+        })
+    );
+});
 bot.on(
     ['document', 'photo', 'video', 'animation', 'audio', 'voice', 'video_note', 'sticker'],
     handleFileMessage
@@ -4381,131 +4473,48 @@ Kuota: ${esc(String(q.error || res.out).slice(0, 800))}`,
     }
     if (!trimmed.startsWith('/')) {
         handleAgyRequest(ctx, trimmed).catch((err) =>
-            console.error('[handleAgyRequest error]', err)
+            logger.error('[handleAgyRequest error]', err)
         );
         return;
+    }
+    const typedCommand = trimmed.slice(1).split(/\s+/)[0].split('@')[0].toLowerCase();
+    if (typedCommand && !KNOWN_COMMANDS.includes(typedCommand)) {
+        return sendUnknownCommandPanel(ctx, typedCommand);
     }
     return next();
 });
 bot.catch((err, ctx) => {
-    console.error('[bot error]', err);
+    logger.error('[bot error]', err);
     try {
         safeReply(ctx, `💥 ${String(err).slice(0, 800)}`);
     } catch {}
 });
 let isBotRunning = false;
-const ANSI = {
-    reset: '\x1b[0m',
-    bold: '\x1b[1m',
-    dim: '\x1b[2m',
-    cyan: '\x1b[36m',
-    magenta: '\x1b[35m',
-    green: '\x1b[32m',
-    yellow: '\x1b[33m',
-    gray: '\x1b[90m'
-};
-function printBanner(me, ver) {
-    const ascii = String.raw`
-   ___   ______ __  __ _    __ _____  __
-  /   | / ____/ \ \/ /| |  / // ____// /
- / /| |/ / __    \  / | | / // __/  / /
-/ ___ / /_/ /    / /  | |/ // /___ / /___
-/_/  |_\____/   /_/   |___//_____//_____/  `;
-    const modeStr = getIsPublic()
-        ? `${ANSI.green}Public${ANSI.reset}`
-        : `${ANSI.yellow}Private${ANSI.reset}`;
-    console.log(ANSI.cyan + ANSI.bold + ascii + ANSI.reset);
-    console.log(ANSI.magenta + ANSI.bold + '       AGYVEL — Telegram Antigravity Bot' + ANSI.reset);
-    console.log(ANSI.gray + '────────────────────────────────────────────────────' + ANSI.reset);
-    console.log(
-        ANSI.gray +
-            ' • ' +
-            ANSI.cyan +
-            'Bot Name   ' +
-            ANSI.reset +
-            ': ' +
-            ANSI.bold +
-            `${BOT_NAME} (@${me.username})` +
-            ANSI.reset
-    );
-    console.log(
-        ANSI.gray +
-            ' • ' +
-            ANSI.cyan +
-            'Agy CLI    ' +
-            ANSI.reset +
-            ': ' +
-            ANSI.green +
-            `v${ver.version || 'unknown'}` +
-            ANSI.reset
-    );
-    console.log(
-        ANSI.gray +
-            ' • ' +
-            ANSI.cyan +
-            'Model      ' +
-            ANSI.reset +
-            ': ' +
-            ANSI.yellow +
-            DEFAULT_MODEL +
-            ANSI.reset
-    );
-    console.log(
-        ANSI.gray +
-            ' • ' +
-            ANSI.cyan +
-            'Access     ' +
-            ANSI.reset +
-            ': ' +
-            modeStr +
-            ANSI.gray +
-            (getIsPublic() ? ' (Semua orang)' : ` (${ALLOWED.length} Whitelist)`) +
-            ANSI.reset
-    );
-    console.log(
-        ANSI.gray +
-            ' • ' +
-            ANSI.cyan +
-            'Watermark  ' +
-            ANSI.reset +
-            ': ' +
-            (CHAT_WATERMARK
-                ? ANSI.dim + CHAT_WATERMARK + ANSI.reset
-                : ANSI.gray + '(Nonaktif)' + ANSI.reset)
-    );
-    console.log(
-        ANSI.gray +
-            ' • ' +
-            ANSI.cyan +
-            'Status     ' +
-            ANSI.reset +
-            ': ' +
-            ANSI.green +
-            ANSI.bold +
-            'Online & Ready!' +
-            ANSI.reset
-    );
-    console.log(ANSI.gray + '────────────────────────────────────────────────────' + ANSI.reset);
-}
 async function main() {
     try {
         try {
             const setup = require('./setup.js');
             await setup.ensureAgyInstalled();
         } catch (e) {
-            console.warn('[agy-telegram-bot] Peringatan saat cek agy CLI:', e.message);
+            logger.warn('[agy-telegram-bot] Peringatan saat cek agy CLI:', e.message);
         }
         const me = await bot.telegram.getMe();
         const ver = await agy.agyVersion().catch(() => ({
             version: 'unknown'
         }));
-        printBanner(me, ver);
+        logger.printBanner(me, ver, {
+            botName: BOT_NAME,
+            defaultModel: DEFAULT_MODEL,
+            isPublic: getIsPublic(),
+            allowedCount: ALLOWED.length,
+            watermark: CHAT_WATERMARK
+        });
         bot.launch({
             dropPendingUpdates: true
         });
         isBotRunning = true;
     } catch (err) {
-        console.error('[agy-telegram-bot] Gagal memulai bot:', err);
+        logger.error('[agy-telegram-bot] Gagal memulai bot:', err);
         process.exit(1);
     }
 }
