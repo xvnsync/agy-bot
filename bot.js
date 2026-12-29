@@ -322,6 +322,20 @@ function isReplaceablePanel(text, extra = {}) {
     return !!extra.reply_markup || String(text ?? '').length <= 1200;
 }
 
+function fullWidthKeyboard(rows) {
+    return {
+        reply_markup: {
+            inline_keyboard: rows.map((row) =>
+                row.map((button) => ({
+                    text: button.text,
+                    callback_data: button.callbackData,
+                    ...(button.style ? { style: button.style } : {})
+                }))
+            )
+        }
+    };
+}
+
 async function sendRichPanel(ctx, payload, extra = {}) {
     if (extra.replace !== false) {
         await deletePreviousPanel(ctx);
@@ -618,13 +632,16 @@ async function sendCommandList(ctx) {
             ],
             { bordered: true, striped: true, hasHeader: true }
         )
-        .buttonRow(
-            [{ text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }],
-            'center'
-        );
+;
 
     try {
-        return await sendRichPanel(ctx, menu.build());
+        return await sendRichPanel(
+            ctx,
+            menu.build(),
+            fullWidthKeyboard([
+                [{ text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }]
+            ])
+        );
     } catch (error) {
         console.warn(
             '[commands] Rich Message gagal, menggunakan tampilan kompatibel:',
@@ -701,70 +718,31 @@ async function sendMenuCard(ctx) {
             'Autentikasi menggunakan alur OAuth resmi.',
             'Data akun dan proyek pengguna tidak ditampilkan kepada pengguna lain.'
         )
-        .divider()
-        .buttonRow(
-            [
-                {
-                    text: '➕ Tambah Akun',
-                    callbackData: 'act:addaccount',
-                    style: 'success'
-                },
-                {
-                    text: '🔄 Cek Kuota',
-                    callbackData: 'act:quota',
-                    style: 'primary'
-                }
-            ],
-            'center'
-        )
-        .buttonRow(
-            [
-                {
-                    text: '📁 Workspace',
-                    callbackData: 'act:files',
-                    style: 'primary'
-                },
-                {
-                    text: '🆕 Sesi Baru',
-                    callbackData: 'act:new',
-                    style: 'danger'
-                }
-            ],
-            'center'
-        )
-        .buttonRow(
-            [
-                {
-                    text: '⌘ Daftar Command',
-                    callbackData: 'act:commands',
-                    style: 'primary'
-                }
-            ],
-            'center'
-        );
+        .divider();
+
+    const menuButtons = [
+        [
+            { text: '➕ Tambah Akun', callbackData: 'act:addaccount', style: 'success' },
+            { text: '🔄 Cek Kuota', callbackData: 'act:quota', style: 'primary' }
+        ],
+        [
+            { text: '📁 Workspace', callbackData: 'act:files', style: 'primary' },
+            { text: '🆕 Sesi Baru', callbackData: 'act:new', style: 'danger' }
+        ],
+        [{ text: '⌘ Daftar Command', callbackData: 'act:commands', style: 'primary' }]
+    ];
 
     if (isOwner(ctx)) {
-        menu.buttonRow(
-            [
-                {
-                    text: '🔌 Provider',
-                    callbackData: 'owner:providers',
-                    style: 'primary'
-                },
-                {
-                    text: '👑 Panel Owner',
-                    callbackData: 'act:owner',
-                    style: 'primary'
-                }
-            ],
-            'center'
-        );
+        menuButtons.push([
+            { text: '🔌 Provider', callbackData: 'owner:providers', style: 'primary' },
+            { text: '👑 Panel Owner', callbackData: 'act:owner', style: 'primary' }
+        ]);
     }
 
     menu.footer('Powered by XvnSynC - t.me/luyatiem');
 
     try {
-        return await sendRichPanel(ctx, menu.build());
+        return await sendRichPanel(ctx, menu.build(), fullWidthKeyboard(menuButtons));
     } catch (error) {
         console.warn('[menu] Rich Message gagal, menggunakan tampilan kompatibel:', error.message);
 
@@ -887,17 +865,19 @@ bot.command('status', async (ctx) => {
             { bordered: true, striped: true, hasHeader: true }
         )
         .divider()
-        .buttonRow(
-            [
-                { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' },
-                { text: '🔄 Cek Kuota', callbackData: 'act:quota', style: 'primary' }
-            ],
-            'center'
-        )
         .footer('Powered by XvnSynC - t.me/luyatiem');
 
     try {
-        return await sendRichPanel(ctx, status.build());
+        return await sendRichPanel(
+            ctx,
+            status.build(),
+            fullWidthKeyboard([
+                [
+                    { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' },
+                    { text: '🔄 Cek Kuota', callbackData: 'act:quota', style: 'primary' }
+                ]
+            ])
+        );
     } catch (error) {
         console.warn(
             '[status] Rich Message gagal, menggunakan tampilan kompatibel:',
