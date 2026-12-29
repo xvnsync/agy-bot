@@ -2736,6 +2736,85 @@ async function executeBroadcast(ctx, messageOrText, opts = {}) {
     );
 }
 bot.command('owner', sendOwnerPanel);
+bot.command('backup', async (ctx) => {
+    if (!isOwner(ctx)) return safeReply(ctx, '⛔ Perintah ini khusus untuk Owner.');
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const zipName = `agy-bot-backup-${stamp}.zip`;
+    const zipPath = path.join(os.tmpdir(), zipName);
+
+    await replyRichPanel(
+        ctx,
+        richPanel({
+            title: '🗄️ Membuat Backup',
+            intro: 'Sedang membuat file zip backup script, tunggu sebentar...'
+        })
+    );
+
+    const excludes = [
+        'node_modules/*',
+        '.git/*',
+        'data/*',
+        'workspace/*',
+        '.env',
+        '*.log',
+        '*.zip'
+    ];
+    const args = ['-r', zipPath, '.', '-x', ...excludes];
+
+    const result = await new Promise((resolvePromise) => {
+        const child = spawn('zip', args, { cwd: __dirname });
+        let stderr = '';
+
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk;
+        });
+        child.on('error', (error) => resolvePromise({ ok: false, error: error.message }));
+        child.on('close', (code) =>
+            resolvePromise({ ok: code === 0, error: stderr.trim() })
+        );
+    });
+
+    if (!result.ok || !fs.existsSync(zipPath)) {
+        return replyRichPanel(
+            ctx,
+            richPanel({
+                title: '❌ Backup Gagal',
+                intro: 'Gagal membuat file zip backup. Pastikan perintah <code>zip</code> terpasang di server.',
+                pre: result.error || 'zip tidak ditemukan'
+            })
+        );
+    }
+
+    const size = fs.statSync(zipPath).size;
+    const sizeLabel =
+        size >= 1024 * 1024
+            ? `${(size / 1024 / 1024).toFixed(2)} MB`
+            : `${(size / 1024).toFixed(1)} KB`;
+
+    try {
+        await ctx.telegram.sendDocument(OWNER_ID, {
+            source: zipPath,
+            filename: zipName
+        });
+    } finally {
+        fs.rmSync(zipPath, { force: true });
+    }
+
+    return replyRichPanel(
+        ctx,
+        richPanel({
+            title: '✅ Backup Terkirim',
+            rows: [
+                ['File', `<code>${zipName}</code>`],
+                ['Ukuran', sizeLabel],
+                ['Dikecualikan', 'node_modules, .git, data, workspace, .env, log, zip']
+            ],
+            buttons: [[{ text: '👑 Panel Owner', callbackData: 'act:owner', style: 'primary' }]]
+        })
+    );
+});
+
 bot.command('broadcast', async (ctx) => {
     if (!isOwner(ctx)) return safeReply(ctx, '⛔ Perintah ini khusus untuk Owner.');
     const text = ctx.message.text.replace(/^\/broadcast(@\w+)?\s*/i, '').trim();
