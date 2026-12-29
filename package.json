@@ -1,0 +1,20 @@
+{
+    "name": "agy-telegram-bot",
+    "version": "1.0.0",
+    "description": "Telegram bot that drives local Antigravity agy CLI — chat, login via Telegram, skills/plugins, streaming",
+    "type": "commonjs",
+    "main": "bot.js",
+    "scripts": {
+        "setup": "node setup.js",
+        "prestart": "node setup.js",
+        "start": "node bot.js",
+        "dev": "node --watch bot.js"
+    },
+    "dependencies": {
+        "dotenv": "^16.4.5",
+        "@icanseeuanywhere/telekaf": "^4.17.1"
+    },
+    "engines": {
+        "node": ">=18"
+    }
+}

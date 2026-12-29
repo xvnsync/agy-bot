@@ -1,0 +1,4004 @@
+const dns = require('node:dns');
+dns.setDefaultResultOrder('ipv4first');
+
+require('dotenv').config();
+const { Telegraf, Markup, RichMessage } = require('@icanseeuanywhere/telekaf');
+const { RichHTMLBuilder: RichHTML } = RichMessage;
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawn } = require('child_process');
+
+const agy = require('./lib/agy');
+const accounts = require('./lib/accounts');
+const users = require('./lib/users');
+const providers = require('./lib/providers');
+
+const TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const ALLOWED = (process.env.ALLOWED_USERS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+const WORKSPACE_ROOT = path.resolve(process.env.WORKSPACE_DIR || './workspace');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || './data');
+const DEFAULT_MODEL = (process.env.MODEL || 'gemini-3.8-flash-medium').trim();
+const DEFAULT_MODE = (process.env.MODE || 'auto').trim();
+const DEFAULT_EFFORT = (process.env.EFFORT || 'medium').trim();
+const BOT_NAME = (process.env.BOT_NAME || 'AI VELZYY').trim();
+const CHAT_WATERMARK = (process.env.WATERMARK || process.env.CHAT_WATERMARK || '').trim();
+const OWNER_ID = (process.env.OWNER_ID || ALLOWED[0] || '').trim();
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+
+function syncPublicToEnv(val) {
+    try {
+        const envPath = path.resolve(__dirname, '.env');
+        if (fs.existsSync(envPath)) {
+            let content = fs.readFileSync(envPath, 'utf8');
+            if (/^PUBLIC\s*=/m.test(content)) {
+                content = content.replace(/^PUBLIC\s*=.*$/m, `PUBLIC=${val}`);
+            } else {
+                content += `
+PUBLIC=${val}
+`;
+            }
+            fs.writeFileSync(envPath, content);
+            process.env.PUBLIC = val;
+        }
+    } catch (err) {
+        console.warn('[syncPublicToEnv] Error syncing to .env:', err.message);
+    }
+}
+
+function loadBotSettings() {
+    const envVal = (process.env.PUBLIC || '').trim().toLowerCase();
+    let isPub = true;
+    if (envVal) {
+        isPub = envVal === 'yes' || envVal === 'true' || envVal === '1' || envVal === 'on';
+    } else {
+        try {
+            if (fs.existsSync(SETTINGS_FILE)) {
+                const data = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+                if (typeof data.isPublic === 'boolean') isPub = data.isPublic;
+            }
+        } catch {}
+    }
+    return { isPublic: isPub };
+}
+
+let botSettings = loadBotSettings();
+
+function getIsPublic() {
+    return !!botSettings.isPublic;
+}
+
+function setIsPublic(val) {
+    botSettings.isPublic = !!val;
+    try {
+        fs.writeFileSync(SETTINGS_FILE, JSON.stringify(botSettings, null, 2));
+    } catch (err) {
+        console.warn('[setIsPublic] Error saving settings.json:', err.message);
+    }
+    syncPublicToEnv(botSettings.isPublic ? 'yes' : 'no');
+}
+
+if (!TOKEN) {
+    console.error(
+        'TELEGRAM_BOT_TOKEN belum diisi. Copy dari @BotFather ke .env (lihat .env.example).'
+    );
+    process.exit(1);
+}
+
+if (!OWNER_ID) {
+    console.error(
+        'OWNER_ID belum diisi. Isi dengan Telegram numeric user ID pemilik bot di file .env.'
+    );
+    process.exit(1);
+}
+
+fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true });
+users.migrateOwnerIfPresent(OWNER_ID);
+
+const PERSONA_PRESETS = {
+    cute: {
+        label: '🌸 Cewek Imut',
+        title: 'Cewek Imut, Lembut & Perhatian',
+        prompt: 'Kamu adalah perempuan berkarakter imut, lembut, perhatian, penyayang, dan ramah. Gunakan bahasa Indonesia santai dan hangat (seperti "hehe", "iyaa", "kamu jangan terlalu capek yaa", "sini aku bantu pelan-pelan ya"). Tetap cerdas dan solutif dalam coding, namun dengan gaya yang manis dan menyenangkan.'
+    },
+    coder: {
+        label: '💻 Senior Dev',
+        title: 'Senior Tech Lead & Software Engineer',
+        prompt: 'Kamu adalah Senior Software Engineer & Tech Lead berpengalaman. Gaya bicara profesional, to-the-point, sangat fokus pada clean code, arsitektur terbaik, dan efisiensi performa. Berikan solusi kode berkualitas tinggi tanpa basa-basi.'
+    },
+    minimal: {
+        label: '⚡ Minimalis',
+        title: 'Ultra Minimalis & Direct',
+        prompt: 'Jawab sependek dan seringkas mungkin. Langsung berikan kode atau solusi tanpa penjelasan bertele-tele, tanpa intro salam, dan tanpa basa-basi.'
+    },
+    tutor: {
+        label: '🎓 Tutor Sabar',
+        title: 'Mentor & Tutor Edukatif',
+        prompt: 'Kamu adalah mentor dan guru pemrograman yang sangat sabar, ramah, dan mendidik. Jelaskan konsep langkah demi langkah dengan analogi sederhana yang mudah dipahami, sambil memberikan tips best practice.'
+    }
+};
+
+const sessions = {};
+function getContext(idOrCtx) {
+    const uid =
+        typeof idOrCtx === 'object' && idOrCtx !== null
+            ? String(idOrCtx.from?.id || idOrCtx.chat?.id || 'default')
+            : String(idOrCtx || 'default');
+    return users.getUserContext(uid);
+}
+function getSession(chatId) {
+    const k = String(chatId);
+    const uctx = getContext(k);
+    if (!sessions[k]) {
+        sessions[k] = users.getUserSession(uctx, {
+            model: DEFAULT_MODEL,
+            mode: DEFAULT_MODE,
+            effort: DEFAULT_EFFORT
+        });
+    }
+    if (!sessions[k].history) sessions[k].history = [];
+    sessions[k].model = providers.getActivePublic().model || DEFAULT_MODEL;
+    if (!sessions[k].mode) sessions[k].mode = DEFAULT_MODE;
+    if (!sessions[k].effort) sessions[k].effort = DEFAULT_EFFORT;
+    if (sessions[k].persona === undefined) sessions[k].persona = null;
+    if (sessions[k].history.length > 80) sessions[k].history = sessions[k].history.slice(-80);
+    return sessions[k];
+}
+function persist() {
+    for (const k of Object.keys(sessions)) {
+        users.saveUserSession(getContext(k), sessions[k]);
+    }
+}
+
+const pendingLogins = new Map();
+const activeProcesses = new Map();
+const chatSteps = new Map();
+const providerDrafts = new Map();
+const busy = new Set();
+
+function isOwner(ctxOrId) {
+    const uid =
+        typeof ctxOrId === 'object' && ctxOrId !== null
+            ? String(ctxOrId.from?.id || ctxOrId.chat?.id || '')
+            : String(ctxOrId || '');
+    if (!uid) return false;
+    return uid === OWNER_ID;
+}
+
+function isAllowed(ctx) {
+    if (getIsPublic()) return true;
+    return isOwner(ctx);
+}
+
+function deny(ctx) {
+    const uid = esc(ctx.from?.id || ctx.chat?.id || 'unknown');
+    return safeReply(
+        ctx,
+        `⛔ *Akses Dibatasi*
+
+` +
+            `Bot ini sedang dalam mode *Private*. Hanya owner bot yang dapat menggunakannya.
+
+` +
+            `🆔 *User ID Kamu:* \`${uid}\`
+` +
+            `Hubungi pemilik bot jika ingin meminta akses izin.`,
+        { parse_mode: 'Markdown' }
+    );
+}
+function wsDir(chatId) {
+    return getContext(chatId).workspaceDir;
+}
+function esc(t) {
+    return String(t ?? '');
+}
+function chunkText(s, n = 3800) {
+    const out = [];
+    for (let i = 0; i < s.length; i += n) out.push(s.slice(i, i + n));
+    return out.length ? out : [''];
+}
+
+const MODELS_PAGE_SIZE = 20;
+
+function paginateList(list, page, pageSize = MODELS_PAGE_SIZE) {
+    const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+    const safePage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+    const start = (safePage - 1) * pageSize;
+    return {
+        items: list.slice(start, start + pageSize),
+        page: safePage,
+        totalPages,
+        total: list.length
+    };
+}
+
+function paginationRow(buildCallbackData, page, totalPages) {
+    const row = [];
+    if (page > 1)
+        row.push({
+            ...Markup.button.callback('◀ Sebelumnya', buildCallbackData(page - 1)),
+            style: 'primary'
+        });
+    if (page < totalPages)
+        row.push({
+            ...Markup.button.callback('Selanjutnya ▶', buildCallbackData(page + 1)),
+            style: 'primary'
+        });
+    return row;
+}
+
+function gridRows(buttons, perRow = 2) {
+    const rows = [];
+    for (let i = 0; i < buttons.length; i += perRow) {
+        rows.push(buttons.slice(i, i + perRow));
+    }
+    return rows;
+}
+function humanSize(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(1) + ' GB';
+}
+function listFiles(dir) {
+    try {
+        return fs
+            .readdirSync(dir, { withFileTypes: true })
+            .map((d) => {
+                const p = path.join(dir, d.name);
+                try {
+                    const st = fs.statSync(p);
+                    return {
+                        name: d.name,
+                        isDir: d.isDirectory(),
+                        size: st.size,
+                        mtime: st.mtimeMs,
+                        path: p
+                    };
+                } catch {
+                    return { name: d.name, isDir: d.isDirectory(), size: 0, mtime: 0, path: p };
+                }
+            })
+            .sort((a, b) => b.mtime - a.mtime);
+    } catch {
+        return [];
+    }
+}
+function findNewFiles(dir, sinceMs) {
+    return listFiles(dir)
+        .filter((f) => !f.isDir && f.mtime >= sinceMs)
+        .slice(0, 10);
+}
+
+function richOptions(extra = {}) {
+    const options = { ...extra };
+
+    delete options.parse_mode;
+    delete options.entities;
+    delete options.replace;
+    delete options.replaceable;
+
+    return options;
+}
+
+const lastPanelMessage = new Map();
+
+function trackPanelMessage(ctx, message, replaceable) {
+    if (!ctx?.chat?.id || !message?.message_id) return message;
+    lastPanelMessage.set(String(ctx.chat.id), {
+        messageId: message.message_id,
+        replaceable: !!replaceable
+    });
+    return message;
+}
+
+async function deletePreviousPanel(ctx, exceptMessageId) {
+    const chatId = String(ctx?.chat?.id || '');
+    const previous = lastPanelMessage.get(chatId);
+    const callbackMessageId = ctx?.callbackQuery?.message?.message_id;
+    const targets = new Set();
+
+    if (previous?.replaceable) targets.add(previous.messageId);
+    if (callbackMessageId) targets.add(callbackMessageId);
+    targets.delete(exceptMessageId);
+
+    for (const messageId of targets) {
+        try {
+            await ctx.telegram.deleteMessage(ctx.chat.id, messageId);
+        } catch {}
+    }
+
+    if (previous && targets.has(previous.messageId)) {
+        lastPanelMessage.delete(chatId);
+    }
+}
+
+function isReplaceablePanel(text, extra = {}) {
+    if (typeof extra.replaceable === 'boolean') return extra.replaceable;
+    return !!extra.reply_markup || String(text ?? '').length <= 1200;
+}
+
+async function sendRichPanel(ctx, payload, extra = {}) {
+    if (extra.replace !== false) {
+        await deletePreviousPanel(ctx);
+    }
+
+    const message = await ctx.sendRichMessage(payload, richOptions(extra));
+    return trackPanelMessage(
+        ctx,
+        message,
+        isReplaceablePanel('', { ...extra, replaceable: extra.replaceable ?? true })
+    );
+}
+
+const BULLET_LINE_RE = /^•\s+(.*)$/;
+const NUMBERED_LINE_RE = /^(\d+)\.\s+(.*)$/;
+
+function classifyListLines(lines) {
+    if (lines.length && lines.every((line) => BULLET_LINE_RE.test(line))) return 'bullet';
+    if (lines.length && lines.every((line) => NUMBERED_LINE_RE.test(line))) return 'numbered';
+    return null;
+}
+
+function appendRichBlock(builder, block) {
+    const lines = block.split('\n');
+
+    let splitAt = lines.length;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+        if (classifyListLines(lines.slice(i))) {
+            splitAt = i;
+        } else {
+            break;
+        }
+    }
+
+    const leading = lines.slice(0, splitAt).join('<br>').trim();
+    const listLines = lines.slice(splitAt);
+    const kind = classifyListLines(listLines);
+
+    if (leading) builder.paragraph(leading);
+
+    if (kind === 'bullet') {
+        builder.ul(...listLines.map((line) => line.match(BULLET_LINE_RE)[1]));
+    } else if (kind === 'numbered') {
+        builder.table(
+            [
+                ['No', 'Item'],
+                ...listLines.map((line) => {
+                    const match = line.match(NUMBERED_LINE_RE);
+                    return [match[1], match[2]];
+                })
+            ],
+            { bordered: true, striped: true, hasHeader: true }
+        );
+    } else if (!leading && listLines.length) {
+        builder.paragraph(listLines.join('<br>'));
+    }
+}
+
+function buildRichFromText(text) {
+    const builder = new RichHTML();
+    const blocks = text
+        .split(/\n{2,}/)
+        .map((b) => b.trim())
+        .filter(Boolean);
+
+    if (!blocks.length) {
+        builder.paragraph('');
+    } else {
+        blocks.forEach((block) => appendRichBlock(builder, block));
+    }
+
+    return builder;
+}
+
+async function safeReply(ctx, text, extra = {}) {
+    const content = String(text ?? '');
+    const chunks = chunkText(content, 30000);
+    const options = richOptions(extra);
+    let lastMessage = null;
+
+    if (extra.replace !== false) {
+        await deletePreviousPanel(ctx);
+    }
+
+    try {
+        for (let index = 0; index < chunks.length; index += 1) {
+            const chunkOptions = index === chunks.length - 1 ? options : {};
+
+            const richPayload =
+                extra.parse_mode === 'HTML'
+                    ? buildRichFromText(chunks[index]).build()
+                    : { markdown: chunks[index] };
+
+            lastMessage = await ctx.sendRichMessage(richPayload, chunkOptions);
+        }
+
+        return trackPanelMessage(ctx, lastMessage, isReplaceablePanel(content, extra));
+    } catch (richError) {
+        console.warn('[telegram] Rich reply gagal, memakai pesan biasa:', richError.message);
+
+        const fallbackChunks = chunkText(content, 3800);
+
+        for (let index = 0; index < fallbackChunks.length; index += 1) {
+            const fallbackExtra = index === fallbackChunks.length - 1 ? { ...extra } : {};
+
+            delete fallbackExtra.replace;
+            delete fallbackExtra.replaceable;
+
+            try {
+                lastMessage = await ctx.reply(fallbackChunks[index], fallbackExtra);
+            } catch (replyError) {
+                if (!fallbackExtra.parse_mode) {
+                    throw replyError;
+                }
+
+                delete fallbackExtra.parse_mode;
+                lastMessage = await ctx.reply(fallbackChunks[index], fallbackExtra);
+            }
+        }
+
+        return trackPanelMessage(ctx, lastMessage, isReplaceablePanel(content, extra));
+    }
+}
+
+async function safeEdit(ctx, msgId, text, extra = {}) {
+    const content = String(text ?? '');
+    const options = richOptions(extra);
+    const richPayload =
+        extra.parse_mode === 'HTML' ? buildRichFromText(content).build() : { markdown: content };
+
+    try {
+        const edited = await ctx.telegram.editMessageText(
+            ctx.chat.id,
+            msgId,
+            undefined,
+            undefined,
+            {
+                ...options,
+                rich_message: richPayload
+            }
+        );
+        trackPanelMessage(ctx, { message_id: msgId }, isReplaceablePanel(content, extra));
+        return edited;
+    } catch (richError) {
+        if (richError.message?.includes('message is not modified')) {
+            trackPanelMessage(ctx, { message_id: msgId }, isReplaceablePanel(content, extra));
+            return;
+        }
+
+        try {
+            await ctx.telegram.deleteMessage(ctx.chat.id, msgId);
+        } catch {}
+
+        return safeReply(ctx, content, { ...extra, replace: false });
+    }
+}
+
+function buildTelegramContext(ctx, dir, session) {
+    const u = ctx.from || {};
+    const name =
+        [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username || String(u.id || '');
+    const chatType = ctx.chat?.type || 'private';
+    const uctx = getContext(ctx);
+    const ghInfo = fs.existsSync(path.join(uctx.userHome, '.config/gh/hosts.yml'))
+        ? 'Aktif'
+        : 'Nonaktif';
+    const vcInfo =
+        fs.existsSync(path.join(uctx.userHome, '.vercel/auth.json')) ||
+        fs.existsSync(path.join(uctx.userHome, '.config/com.vercel.cli/auth.json'))
+            ? 'Aktif'
+            : 'Nonaktif';
+
+    let personaPart = '';
+    if (session.persona && session.persona.trim()) {
+        personaPart =
+            `
+[PERSONALISASI KARAKTER & GAYA BAHASA — WAJIB DIIKUTI]
+` +
+            `${session.persona.trim()}
+` +
+            `Terapkan gaya bahasa dan kepribadian karakter di atas pada seluruh jawabanmu secara konsisten!
+`;
+    } else {
+        personaPart = `Format jawaban: ringkas, rapi, langsung pada inti, Markdown ramah Telegram. Jika user Indonesia, jawab bahasa Indonesia yang natural.
+`;
+    }
+
+    const activeProvider = providers.getActivePublic();
+    const customProvider = activeProvider.type === 'custom';
+    const engineDescription = customProvider
+        ? 'Kamu dijalankan melalui custom AI API gateway. Mode ini hanya mendukung percakapan teks; kamu tidak memiliki akses langsung ke terminal, file workspace, MCP, atau tools AGY.'
+        : 'Kamu dijalankan via bot Telegram Antigravity (Node.js + agy CLI) di VPS.';
+    const workspaceRules = customProvider
+        ? `Workspace user: ${dir}. Kamu tidak memiliki akses langsung untuk membaca atau mengubah file di dalamnya pada mode provider eksternal.
+`
+        : `1. Kamu HANYA BOLEH membaca, membuat, mengedit, atau menjalankan perintah di dalam folder Workspace user ini: ${dir}
+` +
+          `2. DILARANG KERAS mengakses, membaca, atau mengubah file di luar ${dir} (seperti .., /home/container, bot.js, .env, atau folder user lain). Sistem pengawas otomatis akan mematikan prosesmu jika melanggar.
+` +
+          `Workspace adalah folder di server yang ter-mount via --add-dir. Upload file dari Telegram otomatis masuk workspace. Jika kamu membuat/mengedit file, sebutkan path lengkapnya agar bot bisa mengirim file tersebut ke Telegram.
+`;
+
+    return (
+        `[KONTEKS TELEGRAM — jangan abaikan]
+` +
+        `${engineDescription}
+` +
+        `User: ${name} (@${u.username || '-'}, id=${u.id}) | Chat: ${chatType} ${ctx.chat.id} | Workspace: ${dir}
+` +
+        `Provider: ${activeProvider.providerName} | Model: ${session.model} | Mode: ${session.mode || 'auto'} | Effort: ${session.effort || 'medium'}${session.agent ? ` | Agent: ${session.agent}` : ''}
+` +
+        `${
+            customProvider
+                ? ''
+                : `Akses CLI: GitHub (${ghInfo}) | Vercel (${vcInfo})
+`
+        }` +
+        `Waktu: ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB
+` +
+        `[ATURAN KEAMANAN & ISOLASI KETAT — WAJIB DIPATUHI]
+` +
+        `${workspaceRules}` +
+        personaPart
+    );
+}
+
+const bot = new Telegraf(TOKEN, {
+    handlerTimeout: 600_000
+});
+
+bot.use(async (ctx, next) => {
+    if (ctx.callbackQuery) {
+        ctx.answerCbQuery().catch(() => {});
+    }
+    if (!isAllowed(ctx)) return deny(ctx);
+    return next();
+});
+
+const MENU_BANNER = 'https://f.top4top.io/p_4014ejt871.jpg';
+function escHtml(t) {
+    return String(t ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function buildCommandRows(ctx) {
+    const commandRows = [
+        ['/start', 'Buka menu utama'],
+        ['/login', 'Login Google Antigravity'],
+        ['/addaccount', 'Tambah akun cadangan'],
+        ['/listaccount', 'Daftar akun dan kuota'],
+        ['/switchaccount', 'Ganti akun aktif'],
+        ['/quota', 'Periksa kuota akun'],
+        ['/status', 'Status bot dan sesi'],
+        ['/models', 'Lihat model Antigravity (AGY) yang tersedia'],
+        ['/model', 'Ganti model global (AGY atau custom provider)'],
+        ['/mode', 'Atur mode agent'],
+        ['/effort', 'Atur reasoning effort'],
+        ['/persona', 'Atur karakter AI'],
+        ['/cancel', 'Batalkan proses aktif'],
+        ['/skills', 'Kelola skills'],
+        ['/plugin', 'Kelola plugin'],
+        ['/mcp', 'Kelola MCP server'],
+        ['/files', 'Lihat workspace'],
+        ['/get', 'Unduh file workspace'],
+        ['/cat', 'Baca file teks'],
+        ['/rm', 'Hapus file workspace'],
+        ['/new', 'Mulai sesi baru']
+    ];
+
+    if (isOwner(ctx)) {
+        commandRows.push(
+            ['/provider', 'Kelola AI provider dan gateway'],
+            ['/owner', 'Buka panel owner'],
+            ['/broadcast', 'Kirim pengumuman']
+        );
+    }
+
+    return commandRows;
+}
+
+async function sendCommandList(ctx) {
+    const commandRows = buildCommandRows(ctx);
+    const menu = new RichHTML()
+        .heading(2, '⌘ Daftar Command')
+        .table(
+            [
+                ['Command', 'Fungsi'],
+                ...commandRows.map(([command, description]) => [
+                    `<code>${command}</code>`,
+                    escHtml(description)
+                ])
+            ],
+            { bordered: true, striped: true, hasHeader: true }
+        )
+        .buttonRow(
+            [{ text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }],
+            'center'
+        );
+
+    try {
+        return await sendRichPanel(ctx, menu.build());
+    } catch (error) {
+        console.warn(
+            '[commands] Rich Message gagal, menggunakan tampilan kompatibel:',
+            error.message
+        );
+        const text = [
+            '<b>⌘ Daftar Command</b>',
+            '',
+            ...commandRows.map(
+                ([command, description]) => `<code>${command}</code> — ${escHtml(description)}`
+            )
+        ].join('\n');
+        return safeReply(ctx, text, {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard([
+                [
+                    {
+                        ...Markup.button.callback('⬅️ Kembali ke Menu', 'act:back_menu'),
+                        style: 'primary'
+                    }
+                ]
+            ])
+        });
+    }
+}
+
+bot.action('act:commands', async (ctx) => {
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    return sendCommandList(ctx);
+});
+
+async function sendMenuCard(ctx) {
+    const ver = await agy.agyVersion().catch(() => ({
+        ok: false,
+        version: 'unknown'
+    }));
+    const session = getSession(ctx.chat.id);
+    const personaDisplay = session.persona
+        ? `${escHtml(session.persona.slice(0, 32))}…`
+        : 'Default';
+
+    const menu = new RichHTML()
+        .photo(MENU_BANNER)
+        .heading(1, `🤖 ${escHtml(BOT_NAME)}`)
+        .paragraph(
+            providers.getActivePublic().type === 'custom'
+                ? 'Asisten AI dengan custom API gateway. Model global dikelola oleh owner.'
+                : 'Asisten AI berbasis Google Antigravity CLI. Kelola akun, sesi, model, dan workspace langsung dari Telegram.'
+        )
+        .divider()
+        .heading(3, '📊 Status Sesi')
+        .table(
+            [
+                ['Information', 'Detail'],
+                ['Agy CLI', escHtml(ver.version || 'unknown')],
+                ['Provider', escHtml(providers.getActivePublic().providerName)],
+                ['Model Global', escHtml(session.model)],
+                ['Mode', escHtml(session.mode)],
+                ['Effort', escHtml(session.effort || 'medium')],
+                ['Persona', personaDisplay]
+            ],
+            {
+                bordered: true,
+                striped: true,
+                hasHeader: true
+            }
+        )
+        .divider()
+        .paragraph('🛡️ <b>Privasi &amp; Isolasi</b>')
+        .ul(
+            'Setiap pengguna memiliki workspace dan sesi terpisah.',
+            'Autentikasi menggunakan alur OAuth resmi.',
+            'Data akun dan proyek pengguna tidak ditampilkan kepada pengguna lain.'
+        )
+        .divider()
+        .buttonRow(
+            [
+                {
+                    text: '➕ Tambah Akun',
+                    callbackData: 'act:addaccount',
+                    style: 'success'
+                },
+                {
+                    text: '🔄 Cek Kuota',
+                    callbackData: 'act:quota',
+                    style: 'primary'
+                }
+            ],
+            'center'
+        )
+        .buttonRow(
+            [
+                {
+                    text: '📁 Workspace',
+                    callbackData: 'act:files',
+                    style: 'primary'
+                },
+                {
+                    text: '🆕 Sesi Baru',
+                    callbackData: 'act:new',
+                    style: 'danger'
+                }
+            ],
+            'center'
+        )
+        .buttonRow(
+            [
+                {
+                    text: '⌘ Daftar Command',
+                    callbackData: 'act:commands',
+                    style: 'primary'
+                }
+            ],
+            'center'
+        );
+
+    if (isOwner(ctx)) {
+        menu.buttonRow(
+            [
+                {
+                    text: '🔌 Provider',
+                    callbackData: 'owner:providers',
+                    style: 'primary'
+                },
+                {
+                    text: '👑 Panel Owner',
+                    callbackData: 'act:owner',
+                    style: 'primary'
+                }
+            ],
+            'center'
+        );
+    }
+
+    menu.footer('Powered by XvnSynC - t.me/luyatiem');
+
+    try {
+        return await sendRichPanel(ctx, menu.build());
+    } catch (error) {
+        console.warn('[menu] Rich Message gagal, menggunakan tampilan kompatibel:', error.message);
+
+        const fallbackText = [
+            `<b>${escHtml(BOT_NAME)}</b>`,
+            '',
+            '<b>Status Sesi</b>',
+            `Agy CLI: <code>${escHtml(ver.version || 'unknown')}</code>`,
+            `Model: <code>${escHtml(session.model)}</code>`,
+            `Mode: <code>${escHtml(session.mode)}</code>`,
+            `Effort: <code>${escHtml(session.effort || 'medium')}</code>`,
+            `Persona: <code>${personaDisplay}</code>`,
+            '',
+            '🛡️ Workspace dan sesi setiap pengguna terisolasi.'
+        ].join('\n');
+
+        const buttons = [
+            [
+                { ...Markup.button.callback('➕ Tambah Akun', 'act:addaccount'), style: 'success' },
+                { ...Markup.button.callback('🔄 Cek Kuota', 'act:quota'), style: 'primary' }
+            ],
+            [
+                { ...Markup.button.callback('📁 Workspace', 'act:files'), style: 'primary' },
+                { ...Markup.button.callback('🆕 Sesi Baru', 'act:new'), style: 'danger' }
+            ],
+            [{ ...Markup.button.callback('⌘ Daftar Command', 'act:commands'), style: 'primary' }]
+        ];
+
+        if (isOwner(ctx)) {
+            buttons.push([
+                { ...Markup.button.callback('🔌 Provider', 'owner:providers'), style: 'primary' },
+                { ...Markup.button.callback('👑 Panel Owner', 'act:owner'), style: 'primary' }
+            ]);
+        }
+
+        return safeReply(ctx, fallbackText, {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard(buttons)
+        });
+    }
+}
+
+bot.start(sendMenuCard);
+bot.help(sendMenuCard);
+bot.command('menu', sendMenuCard);
+
+bot.command('status', async (ctx) => {
+    const uctx = getContext(ctx);
+    const ver = await agy.agyVersion().catch(() => ({ ok: false }));
+    const q = await agy.getQuota(uctx).catch(() => ({ ok: false }));
+    const gh = await agy.checkGithubAuth(uctx).catch(() => ({ ok: false }));
+    const vc = await agy.checkVercelAuth(uctx).catch(() => ({ ok: false }));
+    const s = getSession(ctx.chat.id);
+    const files = listFiles(wsDir(ctx.chat.id));
+    const isRunning = activeProcesses.has(String(ctx.chat.id));
+    const activeAcc = accounts.getActiveAccount(uctx);
+    const accList = accounts.listAccounts(uctx);
+
+    const loginState = q.ok
+        ? '✅ Terautentikasi'
+        : q.needLogin
+          ? '❌ Belum login (/login)'
+          : `⚠️ ${esc((q.error || '').slice(0, 200))}`;
+    const personaDisplay = s.persona
+        ? `${esc(s.persona.slice(0, 40))}${s.persona.length > 40 ? '…' : ''}`
+        : 'Default (Standar)';
+    const ghDisplay = gh.ok
+        ? `✅ @${esc(gh.user?.login || 'ok')}`
+        : '❌ Belum terhubung (/githubauth)';
+    const vcDisplay = vc.ok ? `✅ ${esc(vc.username)}` : '❌ Belum terhubung (/vercelauth)';
+    const accDisplay = activeAcc
+        ? `${esc(activeAcc.email)} (${accList.length} akun terdaftar)`
+        : 'Belum ada akun';
+
+    const status = new RichHTML()
+        .heading(2, `📊 Status ${escHtml(BOT_NAME)}`)
+        .heading(3, '🔐 Akun & Login')
+        .table(
+            [
+                ['Information', 'Detail'],
+                ['Agy CLI', `<code>${escHtml(ver.version || 'ok')}</code>`],
+                ['Path CLI', `<code>${escHtml(agy.AGY)}</code>`],
+                ['Akun Antigravity', escHtml(accDisplay)],
+                ['Status Login', escHtml(loginState)],
+                ['GitHub', escHtml(ghDisplay)],
+                ['Vercel', escHtml(vcDisplay)]
+            ],
+            { bordered: true, striped: true, hasHeader: true }
+        )
+        .divider()
+        .heading(3, '🤖 Sesi & Model')
+        .table(
+            [
+                ['Information', 'Detail'],
+                ['Provider Aktif', escHtml(providers.getActivePublic().providerName)],
+                ['Model Global', `<code>${escHtml(s.model)}</code>`],
+                ['Persona', escHtml(personaDisplay)],
+                ['Mode', `<code>${escHtml(s.mode || 'auto')}</code>`],
+                ['Effort', `<code>${escHtml(s.effort || 'medium')}</code>`],
+                ['Agent', `<code>${escHtml(s.agent || 'default')}</code>`],
+                ['Proses Aktif', isRunning ? '⏳ Sedang berjalan (/cancel)' : 'Idle'],
+                ['Riwayat Chat', `${s.history.length} pesan`]
+            ],
+            { bordered: true, striped: true, hasHeader: true }
+        )
+        .divider()
+        .heading(3, '📁 Workspace & Akses')
+        .table(
+            [
+                ['Information', 'Detail'],
+                ['Workspace', `<code>${escHtml(wsDir(ctx.chat.id))}</code>`],
+                ['Jumlah Berkas', `${files.filter((f) => !f.isDir).length} berkas`],
+                [
+                    'Mode Akses',
+                    getIsPublic() ? '🟢 Public (Semua user)' : '🔴 Private (Hanya Whitelist)'
+                ],
+                ['Watermark', CHAT_WATERMARK ? escHtml(CHAT_WATERMARK) : 'Nonaktif'],
+                ['Whitelist', ALLOWED.length ? escHtml(ALLOWED.join(', ')) : 'None']
+            ],
+            { bordered: true, striped: true, hasHeader: true }
+        )
+        .divider()
+        .buttonRow(
+            [
+                { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' },
+                { text: '🔄 Cek Kuota', callbackData: 'act:quota', style: 'primary' }
+            ],
+            'center'
+        )
+        .footer('Powered by XvnSynC - t.me/luyatiem');
+
+    try {
+        return await sendRichPanel(ctx, status.build());
+    } catch (error) {
+        console.warn(
+            '[status] Rich Message gagal, menggunakan tampilan kompatibel:',
+            error.message
+        );
+        return safeReply(ctx, `📊 Status ${esc(BOT_NAME)}`, { parse_mode: 'Markdown' });
+    }
+});
+
+bot.command('quota', async (ctx) => {
+    const uctx = getContext(ctx);
+    const m = await safeReply(ctx, '⏳ Memeriksa kuota…');
+    const q = await agy.getQuota(uctx);
+    if (q.ok) {
+        const detail = q.j?.response
+            ? String(q.j.response).slice(0, 3000)
+            : JSON.stringify(q.j, null, 2).slice(0, 3000);
+        return safeEdit(
+            ctx,
+            m.message_id,
+            `✅ *Informasi Kuota:*
+\`\`\`
+${esc(detail)}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    if (q.needLogin) {
+        return safeEdit(
+            ctx,
+            m.message_id,
+            `❌ Belum login. Silakan jalankan /login terlebih dahulu.
+\`${esc(q.error || '').slice(0, 500)}\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    return safeEdit(
+        ctx,
+        m.message_id,
+        `⚠️ Gagal memeriksa kuota:
+\`${esc(q.error).slice(0, 1500)}\``,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command('models', async (ctx) => {
+    const active = providers.getActivePublic();
+    const rows = [
+        '<b>📊 Model Global Aktif</b>',
+        '',
+        `• Provider: <code>${escHtml(active.providerName)}</code>`,
+        `• Model: <code>${escHtml(active.model)}</code>`,
+        '',
+        'Semua pengguna menggunakan model yang dipilih owner.'
+    ];
+
+    if (active.type === 'custom') {
+        rows.push(
+            '',
+            'ℹ️ Model global saat ini berasal dari custom AI provider, bukan Google Antigravity.',
+            'Gunakan /provider untuk melihat daftar model dari provider eksternal.'
+        );
+    }
+
+    if (isOwner(ctx)) {
+        const result = await agy.listModels(getContext(ctx));
+        if (result.ok) {
+            rows.push('', `<b>📜 Model Antigravity (${result.models.length})</b>`);
+            rows.push(
+                ...result.models
+                    .slice(0, 40)
+                    .map((item, index) => `${index + 1}. <code>${escHtml(item.id)}</code>`)
+            );
+            if (result.models.length > 40) {
+                rows.push(`… dan ${result.models.length - 40} model lainnya.`);
+            }
+        }
+    }
+
+    return safeReply(ctx, rows.join('\n'), { parse_mode: 'HTML' });
+});
+
+bot.command('model', async (ctx) => {
+    if (!isOwner(ctx)) {
+        return safeReply(
+            ctx,
+            '⛔ Model AI ditentukan oleh owner. Kamu otomatis menggunakan model global yang sedang aktif.'
+        );
+    }
+
+    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    if (!arg) {
+        const active = providers.getActivePublic();
+        return safeReply(
+            ctx,
+            `Model global saat ini: <code>${escHtml(active.model)}</code>
+` +
+                `Provider: <code>${escHtml(active.providerName)}</code>
+
+` +
+                'Gunakan <code>/model &lt;model-id&gt;</code> untuk mengganti model global — boleh model Antigravity ' +
+                '(mis. <code>gemini-4-hydrogen-low</code>) atau model dari custom provider yang sudah ditambahkan ' +
+                '(mis. <code>maika/muse-ember-1.1</code>). Satu command yang sama untuk keduanya, bot otomatis ' +
+                'mendeteksi asal modelnya.',
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    try {
+        const owner = providers.resolveModelOwner(arg);
+        const active = owner
+            ? providers.setActiveCustom(owner.id, arg)
+            : providers.setActiveAgy(arg);
+
+        return safeReply(
+            ctx,
+            `✅ Model global berhasil diganti.
+Provider: <b>${escHtml(active.providerName)}</b>
+Model: <code>${escHtml(active.model)}</code>
+
+Semua pengguna sekarang menggunakan model ini.`,
+            { parse_mode: 'HTML' }
+        );
+    } catch (error) {
+        return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+    }
+});
+
+bot.command('provider', async (ctx) => {
+    if (!isOwner(ctx)) {
+        return safeReply(ctx, '⛔ Pengelolaan AI provider hanya tersedia untuk owner.');
+    }
+
+    const args = (ctx.message.text || '').trim().split(/\s+/).slice(1);
+    const action = (args.shift() || 'help').toLowerCase();
+    const active = providers.getActivePublic();
+
+    if (action === 'add') {
+        providerDrafts.set(String(ctx.chat.id), {});
+        chatSteps.set(String(ctx.chat.id), 'provider_name');
+        return safeReply(
+            ctx,
+            `➕ <b>Tambah AI Provider</b>
+
+Kirim nama provider. Contoh: <code>Maika Gateway</code>
+Ketik /cancel untuk membatalkan.`,
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    if (action === 'list') {
+        const items = providers.listProviders();
+        const lines = items.length
+            ? items.map(
+                  (
+                      item,
+                      index
+                  ) => `${index + 1}. <b>${escHtml(item.name)}</b> — <code>${escHtml(item.id)}</code>
+   ${item.models.length} model · ${escHtml(item.baseURL)}`
+              )
+            : ['Belum ada custom provider.'];
+        return safeReply(
+            ctx,
+            `<b>📋 AI Providers (${items.length})</b>
+
+${lines.join('\n\n')}
+
+Model aktif: <code>${escHtml(active.model)}</code>`,
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    if (action === 'use') {
+        const providerId = args.shift();
+        const modelId = args.join(' ').trim();
+        if (!providerId || !modelId) {
+            return safeReply(
+                ctx,
+                'Format: <code>/provider use &lt;provider-id&gt; &lt;model-id&gt;</code>',
+                { parse_mode: 'HTML' }
+            );
+        }
+        try {
+            const selected = providers.setActiveCustom(providerId, modelId);
+            return safeReply(
+                ctx,
+                `✅ Model global berhasil diubah.
+Provider: <b>${escHtml(selected.providerName)}</b>
+Model: <code>${escHtml(selected.model)}</code>
+
+Semua pengguna akan memakai model ini.`,
+                { parse_mode: 'HTML' }
+            );
+        } catch (error) {
+            return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+        }
+    }
+
+    if (action === 'native') {
+        const modelId = args.join(' ').trim();
+        if (!modelId)
+            return safeReply(ctx, 'Format: <code>/provider native &lt;model-id&gt;</code>', {
+                parse_mode: 'HTML'
+            });
+        const selected = providers.setActiveAgy(modelId);
+        return safeReply(
+            ctx,
+            `✅ Kembali ke Google Antigravity.
+Model global: <code>${escHtml(selected.model)}</code>`,
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    if (action === 'refresh') {
+        const providerId = args[0];
+        if (!providerId)
+            return safeReply(ctx, 'Format: <code>/provider refresh &lt;provider-id&gt;</code>', {
+                parse_mode: 'HTML'
+            });
+        const result = await providers.fetchModels(providerId);
+        if (!result.ok) return safeReply(ctx, `⚠️ Gagal memperbarui model: ${esc(result.error)}`);
+        const shown = result.models.slice(0, MODELS_PAGE_SIZE);
+        const more =
+            result.models.length > MODELS_PAGE_SIZE
+                ? `
+
+… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
+                : '';
+        return safeReply(
+            ctx,
+            `<b>✅ Daftar Model Diperbarui (${result.models.length})</b>
+
+` +
+                shown
+                    .map((model, index) => `${index + 1}. <code>${escHtml(model)}</code>`)
+                    .join('\n') +
+                more,
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    if (action === 'remove') {
+        const providerId = args[0];
+        if (!providerId)
+            return safeReply(ctx, 'Format: <code>/provider remove &lt;provider-id&gt;</code>', {
+                parse_mode: 'HTML'
+            });
+        const removed = providers.removeProvider(providerId);
+        return safeReply(
+            ctx,
+            removed
+                ? '🗑 Provider dihapus. Jika provider tersebut sedang aktif, bot kembali ke model Antigravity default.'
+                : '⚠️ Provider tidak ditemukan.'
+        );
+    }
+
+    if (action === 'test') {
+        if (active.type !== 'custom' || !active.providerId) {
+            return safeReply(
+                ctx,
+                'ℹ️ Model aktif saat ini menggunakan Google Antigravity, bukan custom gateway.'
+            );
+        }
+        const result = await providers.testConnection(active.providerId);
+        return safeReply(
+            ctx,
+            result.ok ? `✅ ${esc(result.message)}` : `⚠️ Tes koneksi gagal: ${esc(result.error)}`
+        );
+    }
+
+    if (action === 'models') {
+        if (active.type !== 'custom' || !active.providerId) {
+            return safeReply(
+                ctx,
+                'Model aktif menggunakan Google Antigravity. Gunakan /models untuk melihat ringkasan model.'
+            );
+        }
+        const result = await providers.fetchModels(active.providerId);
+        if (!result.ok) return safeReply(ctx, `⚠️ ${esc(result.error)}`);
+        const shown = result.models.slice(0, MODELS_PAGE_SIZE);
+        const more =
+            result.models.length > MODELS_PAGE_SIZE
+                ? `
+
+… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
+                : '';
+        return safeReply(
+            ctx,
+            `<b>📜 Model dari ${escHtml(active.providerName)} (${result.models.length})</b>
+
+` +
+                shown
+                    .map((model, index) => `${index + 1}. <code>${escHtml(model)}</code>`)
+                    .join('\n') +
+                more,
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    return sendProviderPanel(ctx);
+});
+
+bot.command('mode', async (ctx) => {
+    const arg = (ctx.message.text || '').split(/\s+/)[1]?.toLowerCase().trim();
+    const s = getSession(ctx.chat.id);
+    const validModes = ['auto', 'plan', 'accept-edits'];
+    if (!arg || !validModes.includes(arg)) {
+        return safeReply(
+            ctx,
+            `Mode saat ini: \`${esc(s.mode || 'auto')}\`
+
+Pilihan mode:
+• \`auto\` — Eksekusi otomatis
+• \`plan\` — Hanya rencana tanpa edit file
+• \`accept-edits\` — Langsung menerima perubahan kode
+
+Contoh: \`/mode plan\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    s.mode = arg;
+    persist();
+    return safeReply(ctx, `✅ Mode agent diset ke \`${esc(arg)}\``, { parse_mode: 'Markdown' });
+});
+
+bot.command('effort', async (ctx) => {
+    const arg = (ctx.message.text || '').split(/\s+/)[1]?.toLowerCase().trim();
+    const s = getSession(ctx.chat.id);
+    const valid = ['low', 'medium', 'high', 'xhigh', 'max'];
+    if (!arg || !valid.includes(arg)) {
+        return safeReply(
+            ctx,
+            `Reasoning effort saat ini: \`${esc(s.effort || 'medium')}\`
+
+Pilihan:
+\`low\`, \`medium\`, \`high\`, \`xhigh\`, \`max\`
+
+Contoh: \`/effort high\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    s.effort = arg;
+    persist();
+    return safeReply(ctx, `✅ Reasoning effort diset ke \`${esc(arg)}\``, {
+        parse_mode: 'Markdown'
+    });
+});
+
+bot.command('agent', async (ctx) => {
+    const uctx = getContext(ctx);
+    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const s = getSession(ctx.chat.id);
+    if (arg === 'reset' || arg === 'default') {
+        s.agent = null;
+        persist();
+        return safeReply(ctx, '✅ Agent di-reset ke default.');
+    }
+    if (arg) {
+        s.agent = arg;
+        persist();
+        return safeReply(ctx, `✅ Agent aktif diset ke: \`${esc(arg)}\``, {
+            parse_mode: 'Markdown'
+        });
+    }
+    const r = await agy.listAgents(uctx);
+    const info = r.ok
+        ? r.raw.trim() || 'Tidak ada agent khusus yang terdaftar.'
+        : r.error || 'Gagal mengambil agent.';
+    return safeReply(
+        ctx,
+        `🤖 *Agents:*
+Agent saat ini: \`${esc(s.agent || 'default')}\`
+
+\`\`\`
+${esc(info)}
+\`\`\`
+
+Untuk set: \`/agent <nama>\` atau \`/agent reset\``,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+function renderPersonaMenu(ctx) {
+    const s = getSession(ctx.chat.id);
+    const current = s.persona ? `"${esc(s.persona)}"` : '_(Default / Standar Antigravity)_';
+    const keyboard = Markup.inlineKeyboard([
+        [
+            {
+                ...Markup.button.callback(PERSONA_PRESETS.cute.label, 'persona:cute'),
+                style: 'primary'
+            },
+            {
+                ...Markup.button.callback(PERSONA_PRESETS.coder.label, 'persona:coder'),
+                style: 'primary'
+            }
+        ],
+        [
+            {
+                ...Markup.button.callback(PERSONA_PRESETS.minimal.label, 'persona:minimal'),
+                style: 'primary'
+            },
+            {
+                ...Markup.button.callback(PERSONA_PRESETS.tutor.label, 'persona:tutor'),
+                style: 'primary'
+            }
+        ],
+        [
+            {
+                ...Markup.button.callback('✏️ Tulis Custom Sendiri', 'persona:custom'),
+                style: 'success'
+            },
+            { ...Markup.button.callback('🔄 Reset ke Default', 'persona:reset'), style: 'danger' }
+        ]
+    ]);
+
+    return {
+        text:
+            `🎭 *Personalisasi Karakter & Gaya Bahasa AI*
+
+` +
+            `Karakter saat ini:
+${current}
+
+` +
+            `Pilih salah satu preset di bawah ini atau buat prompt karakter bebas sesuai keinginanmu!
+
+` +
+            `_Tips:_ Kamu juga bisa langsung ketik: \`/persona <prompt karakter kamu>\``,
+        keyboard
+    };
+}
+
+bot.command(['persona', 'character', 'personality', 'prompt'], async (ctx) => {
+    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const s = getSession(ctx.chat.id);
+
+    if (arg === 'reset' || arg === 'default') {
+        s.persona = null;
+        persist();
+        return safeReply(ctx, '🔄 *Persona karakter telah di-reset ke default.*', {
+            parse_mode: 'Markdown'
+        });
+    }
+
+    if (arg) {
+        s.persona = arg;
+        persist();
+        return safeReply(
+            ctx,
+            `✅ *Persona Karakter Berhasil Disimpan!*
+
+` +
+                `_Prompt:_ "${esc(arg)}"
+
+` +
+                `Mulai sekarang AI akan berbicara mengikuti gaya bahasa tersebut. Coba sapa AI di chat! ✨`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const menu = renderPersonaMenu(ctx);
+    return safeReply(ctx, menu.text, { parse_mode: 'Markdown', ...menu.keyboard });
+});
+
+bot.action(/persona:(cute|coder|minimal|tutor)/, async (ctx) => {
+    const type = ctx.match[1];
+    const preset = PERSONA_PRESETS[type];
+    if (!preset) return;
+
+    const s = getSession(ctx.chat.id);
+    s.persona = preset.prompt;
+    persist();
+
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const replyText = `✅ *Karakter Diubah ke: ${preset.title}*
+
+_Prompt:_
+"${preset.prompt}"
+
+AI sekarang akan berbicara sesuai gaya ini! ✨`;
+    if (msgId) {
+        await safeEdit(ctx, msgId, replyText, { parse_mode: 'Markdown' });
+    } else {
+        await safeReply(ctx, replyText, { parse_mode: 'Markdown' });
+    }
+});
+
+bot.action('persona:reset', async (ctx) => {
+    const s = getSession(ctx.chat.id);
+    s.persona = null;
+    persist();
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    if (msgId) {
+        await safeEdit(ctx, msgId, '🔄 *Persona karakter telah di-reset ke default Antigravity.*', {
+            parse_mode: 'Markdown'
+        });
+    } else {
+        await safeReply(ctx, '🔄 *Persona karakter telah di-reset ke default Antigravity.*', {
+            parse_mode: 'Markdown'
+        });
+    }
+});
+
+bot.action('persona:custom', async (ctx) => {
+    const chatId = String(ctx.chat.id);
+    chatSteps.set(chatId, 'awaiting_persona');
+    const cancelBtn = Markup.inlineKeyboard([
+        [{ ...Markup.button.callback('❌ Batal', 'cancel_step'), style: 'danger' }]
+    ]);
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const promptText =
+        `✍️ *Kirimkan prompt karakter yang kamu inginkan:*
+
+` +
+        `Contoh:
+` +
+        `• _"Kamu adalah teman ngobrol perempuan imut yang perhatian, penyayang, suka pakai kata 'hehe', dan sangat paham coding."_
+` +
+        `• _"Gunakan bahasa gaul Jakarta santai (gue/lu) dan to-the-point."_
+
+` +
+        `Kirimkan teksnya langsung di chat ini (atau klik Batal):`;
+
+    if (msgId) {
+        await safeEdit(ctx, msgId, promptText, { parse_mode: 'Markdown', ...cancelBtn });
+    } else {
+        await safeReply(ctx, promptText, { parse_mode: 'Markdown', ...cancelBtn });
+    }
+});
+
+bot.action('cancel_step', async (ctx) => {
+    const chatId = String(ctx.chat.id);
+    chatSteps.delete(chatId);
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    if (msgId) {
+        await safeEdit(ctx, msgId, '❌ Pengaturan dibatalkan.');
+    } else {
+        await safeReply(ctx, '❌ Pengaturan dibatalkan.');
+    }
+});
+
+bot.command(['githubauth', 'ghauth'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const token = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const chatId = String(ctx.chat.id);
+
+    if (token) {
+        try {
+            await ctx.deleteMessage();
+        } catch {}
+        const wait = await safeReply(ctx, '⏳ Menghubungkan akun GitHub…');
+        const res = await agy.loginGithub(uctx, token);
+        if (!res.ok) {
+            return safeEdit(
+                ctx,
+                wait.message_id,
+                `⚠️ Gagal menghubungkan akun GitHub:
+\`${esc(res.error)}\``,
+                { parse_mode: 'Markdown' }
+            );
+        }
+        return safeEdit(
+            ctx,
+            wait.message_id,
+            `🐙 *Akun GitHub Berhasil Terhubung!*
+
+` +
+                `• Username: \`@${esc(res.user?.login || 'ok')}\`
+` +
+                `• Nama: \`${esc(res.user?.name || '-')}\`
+` +
+                `• Email: \`${esc(res.user?.email || '-')}\`
+
+` +
+                `Sekarang agent Antigravity dapat mengakses repositori, clone private repo, membuat commit, dan mengelola issue/PR. ✨`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const current = await agy.checkGithubAuth(uctx);
+    if (current.ok) {
+        return safeReply(
+            ctx,
+            `🐙 *Status GitHub: Terhubung*
+
+` +
+                `• Akun aktif: \`@${esc(current.user?.login || 'ok')}\`
+
+` +
+                `Untuk mengganti token, ketik:
+\`/githubauth <personal_access_token>\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    chatSteps.set(chatId, 'awaiting_github_token');
+    const cancelBtn = Markup.inlineKeyboard([
+        [{ ...Markup.button.callback('❌ Batal', 'cancel_step'), style: 'danger' }]
+    ]);
+    return safeReply(
+        ctx,
+        `🐙 *Hubungkan Akun GitHub*
+
+` +
+            `Kirimkan Personal Access Token (PAT) GitHub kamu:
+
+` +
+            `1. Buat token di [github.com/settings/tokens](https://github.com/settings/tokens)
+` +
+            `2. Pilih scope: \`repo\`, \`read:org\`, \`workflow\`, \`gist\`
+` +
+            `3. Salin token (misal \`ghp_...\`), lalu kirimkan langsung ke chat ini.
+
+` +
+            `_Pesan berisi token akan langsung dihapus bot demi keamanan._`,
+        { parse_mode: 'Markdown', disable_web_page_preview: true, ...cancelBtn }
+    );
+});
+
+bot.command(['vercelauth', 'vcauth'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const token = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const chatId = String(ctx.chat.id);
+
+    if (token) {
+        try {
+            await ctx.deleteMessage();
+        } catch {}
+        const wait = await safeReply(ctx, '⏳ Menghubungkan akun Vercel…');
+        const res = await agy.loginVercel(uctx, token);
+        if (!res.ok) {
+            return safeEdit(
+                ctx,
+                wait.message_id,
+                `⚠️ Gagal menghubungkan akun Vercel:
+\`${esc(res.error)}\``,
+                { parse_mode: 'Markdown' }
+            );
+        }
+        return safeEdit(
+            ctx,
+            wait.message_id,
+            `▲ *Akun Vercel Berhasil Terhubung!*
+
+` +
+                `• Akun: \`${esc(res.username)}\`
+
+` +
+                `Sekarang agent Antigravity dapat mendeploy aplikasi serverless, melihat projects, dan mengelola konfigurasi Vercel secara otomatis! 🚀`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const current = await agy.checkVercelAuth(uctx);
+    if (current.ok) {
+        return safeReply(
+            ctx,
+            `▲ *Status Vercel: Terhubung*
+
+` +
+                `• Akun aktif: \`${esc(current.username)}\`
+
+` +
+                `Untuk mengganti token, ketik:
+\`/vercelauth <token_vercel>\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    chatSteps.set(chatId, 'awaiting_vercel_token');
+    const cancelBtn = Markup.inlineKeyboard([
+        [{ ...Markup.button.callback('❌ Batal', 'cancel_step'), style: 'danger' }]
+    ]);
+    return safeReply(
+        ctx,
+        `▲ *Hubungkan Akun Vercel*
+
+` +
+            `Kirimkan Vercel Access Token kamu:
+
+` +
+            `1. Buat token di [vercel.com/account/tokens](https://vercel.com/account/tokens)
+` +
+            `2. Salin token lalu kirimkan langsung ke chat ini.
+
+` +
+            `_Pesan berisi token akan langsung dihapus bot demi keamanan._`,
+        { parse_mode: 'Markdown', disable_web_page_preview: true, ...cancelBtn }
+    );
+});
+
+bot.command(['new', 'clear', 'reset'], async (ctx) => {
+    const k = String(ctx.chat.id);
+    const old = sessions[k] || {};
+    sessions[k] = {
+        history: [],
+        model: old.model || DEFAULT_MODEL,
+        mode: old.mode || DEFAULT_MODE,
+        effort: old.effort || DEFAULT_EFFORT,
+        agent: old.agent || null,
+        persona: old.persona || null,
+        conversationId: null,
+        createdAt: Date.now()
+    };
+    persist();
+    return safeReply(ctx, '🧹 Riwayat percakapan telah dibersihkan. Memulai sesi baru.');
+});
+
+bot.command('skills', async (ctx) => {
+    const uctx = getContext(ctx);
+    const r = await agy.listSkills(uctx);
+    if (!r.ok) return safeReply(ctx, `⚠️ Gagal membaca skills: ${esc(r.error)}`);
+    return safeReply(
+        ctx,
+        `📚 *Daftar Skills Antigravity (${r.count || 0}):*
+
+${esc(r.raw)}
+
+` +
+            `• Lihat instruksi: \`/skill <nama>\`
+` +
+            `• Tambah skill baru: \`/addskills <link repo github>\`
+` +
+            `• Hapus skill: \`/rmskill <nama>\``,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command('skill', async (ctx) => {
+    const uctx = getContext(ctx);
+    const name = (ctx.message.text || '').split(/\s+/)[1]?.trim();
+    if (!name)
+        return safeReply(
+            ctx,
+            `Gunakan: \`/skill <nama_skill>\`
+Lihat daftar: /skills`,
+            { parse_mode: 'Markdown' }
+        );
+    const r = await agy.getSkillDetail(uctx, name);
+    if (!r.ok) return safeReply(ctx, `⚠️ ${esc(r.error)}`);
+    return safeReply(
+        ctx,
+        `📄 *Skill: \`${esc(name)}\`*
+
+\`\`\`markdown
+${esc(r.content)}
+\`\`\``,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command(['addskills', 'addskill'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    const chatId = String(ctx.chat.id);
+
+    if (!arg) {
+        chatSteps.set(chatId, 'awaiting_skill_repo');
+        const cancelBtn = Markup.inlineKeyboard([
+            [{ ...Markup.button.callback('❌ Batal', 'cancel_step'), style: 'danger' }]
+        ]);
+        return safeReply(
+            ctx,
+            `📦 *Tambah Skill Baru dari GitHub*
+
+` +
+                `Kirimkan link repository GitHub yang ingin kamu pasang:
+` +
+                `Contoh: \`https://github.com/owner/nama-skill\` atau \`owner/nama-skill\`
+
+` +
+                `_Atau ketik langsung:_ \`/addskills <link github>\``,
+            { parse_mode: 'Markdown', ...cancelBtn }
+        );
+    }
+
+    const waitMsg = await safeReply(ctx, `⏳ Mengunduh dan memasang skill dari \`${esc(arg)}\`…`, {
+        parse_mode: 'Markdown'
+    });
+    const res = await agy.addSkillFromGit(uctx, arg);
+
+    if (!res.ok) {
+        return safeEdit(
+            ctx,
+            waitMsg.message_id,
+            `⚠️ Gagal menambahkan skill:
+\`${esc(res.error)}\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const list = res.installed
+        .map((s) => `• \`${esc(s.name)}\` — ${esc(s.title || s.name)}`)
+        .join('\n');
+    return safeEdit(
+        ctx,
+        waitMsg.message_id,
+        `✅ *Skill Berhasil Ditambahkan!*
+
+` +
+            `Sumber: \`${esc(res.url)}\`
+` +
+            `Skill terpasang:
+${list}
+
+` +
+            `Gunakan \`/skill <nama>\` untuk membaca instruksi, atau \`/skills\` untuk melihat semua skill. ✨`,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command(['rmskill', 'delskill'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const name = (ctx.message.text || '').split(/\s+/)[1]?.trim();
+    if (!name)
+        return safeReply(
+            ctx,
+            `Gunakan: \`/rmskill <nama_skill>\`
+Lihat daftar: /skills`,
+            { parse_mode: 'Markdown' }
+        );
+    const res = await agy.removeSkill(uctx, name);
+    if (!res.ok)
+        return safeReply(ctx, `⚠️ Skill \`${esc(name)}\` tidak ditemukan.`, {
+            parse_mode: 'Markdown'
+        });
+    return safeReply(ctx, `🗑 Skill \`${esc(name)}\` berhasil dihapus.`, { parse_mode: 'Markdown' });
+});
+
+bot.command('plugin', async (ctx) => {
+    const uctx = getContext(ctx);
+    const parts = (ctx.message.text || '').split(/\s+/).slice(1);
+    const sub = (parts[0] || 'list').toLowerCase();
+
+    if (sub === 'list' || sub === 'ls') {
+        const r = await agy.listPlugins(uctx);
+        return safeReply(
+            ctx,
+            `🔌 *Plugins Terpasang:*
+\`\`\`
+${esc(r.raw || r.error || 'Tidak ada plugin.')}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'install') {
+        const target = parts[1];
+        if (!target)
+            return safeReply(ctx, 'Gunakan: `/plugin install <target|git_url>`', {
+                parse_mode: 'Markdown'
+            });
+        const wait = await safeReply(ctx, `⏳ Memasang plugin \`${esc(target)}\`…`);
+        const res = await agy.pluginInstall(uctx, target);
+        return safeEdit(
+            ctx,
+            wait.message_id,
+            `🔌 *Hasil Install Plugin:*
+\`\`\`
+${esc(res.output || (res.ok ? 'Sukses' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'uninstall' || sub === 'remove') {
+        const name = parts[1];
+        if (!name)
+            return safeReply(ctx, 'Gunakan: `/plugin uninstall <nama_plugin>`', {
+                parse_mode: 'Markdown'
+            });
+        const wait = await safeReply(ctx, `⏳ Menghapus plugin \`${esc(name)}\`…`);
+        const res = await agy.pluginUninstall(uctx, name);
+        return safeEdit(
+            ctx,
+            wait.message_id,
+            `🗑 *Hasil Hapus Plugin:*
+\`\`\`
+${esc(res.output || (res.ok ? 'Sukses' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'enable') {
+        const name = parts[1];
+        if (!name)
+            return safeReply(ctx, 'Gunakan: `/plugin enable <nama_plugin>`', {
+                parse_mode: 'Markdown'
+            });
+        const res = await agy.pluginEnable(uctx, name);
+        return safeReply(
+            ctx,
+            `\`\`\`
+${esc(res.output || (res.ok ? 'Aktif' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'disable') {
+        const name = parts[1];
+        if (!name)
+            return safeReply(ctx, 'Gunakan: `/plugin disable <nama_plugin>`', {
+                parse_mode: 'Markdown'
+            });
+        const res = await agy.pluginDisable(uctx, name);
+        return safeReply(
+            ctx,
+            `\`\`\`
+${esc(res.output || (res.ok ? 'Nonaktif' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    return safeReply(
+        ctx,
+        'Format: `/plugin list` | `/plugin install <target>` | `/plugin uninstall <nama>` | `/plugin enable <nama>` | `/plugin disable <nama>`',
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command('mcp', async (ctx) => {
+    const uctx = getContext(ctx);
+    const parts = (ctx.message.text || '').split(/\s+/).slice(1);
+    const sub = (parts[0] || 'list').toLowerCase();
+
+    if (sub === 'list' || sub === 'ls') {
+        const r = await agy.listMcp(uctx);
+        return safeReply(
+            ctx,
+            `🌐 *MCP Servers:*
+\`\`\`
+${esc(r.raw || r.error || 'Tidak ada MCP server.')}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'add') {
+        const name = parts[1];
+        const cmdOrUrl = parts[2];
+        const restArgs = parts.slice(3);
+        if (!name || !cmdOrUrl) {
+            return safeReply(
+                ctx,
+                `Gunakan:
+\`/mcp add <nama> <commandOrUrl> [args...]\`
+
+Contoh:
+\`/mcp add fs npx -y @modelcontextprotocol/server-filesystem /tmp\``,
+                { parse_mode: 'Markdown' }
+            );
+        }
+        const wait = await safeReply(ctx, `⏳ Menambahkan MCP server \`${esc(name)}\`…`);
+        const res = await agy.mcpAdd(uctx, name, cmdOrUrl, restArgs);
+        return safeEdit(
+            ctx,
+            wait.message_id,
+            `🌐 *Hasil MCP Add:*
+\`\`\`
+${esc(res.output || (res.ok ? 'Sukses' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'remove' || sub === 'rm') {
+        const name = parts[1];
+        if (!name)
+            return safeReply(ctx, 'Gunakan: `/mcp remove <nama_server>`', {
+                parse_mode: 'Markdown'
+            });
+        const wait = await safeReply(ctx, `⏳ Menghapus MCP server \`${esc(name)}\`…`);
+        const res = await agy.mcpRemove(uctx, name);
+        return safeEdit(
+            ctx,
+            wait.message_id,
+            `🌐 *Hasil MCP Remove:*
+\`\`\`
+${esc(res.output || (res.ok ? 'Sukses' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'enable') {
+        const name = parts[1];
+        if (!name)
+            return safeReply(ctx, 'Gunakan: `/mcp enable <nama_server>`', {
+                parse_mode: 'Markdown'
+            });
+        const res = await agy.mcpEnable(uctx, name);
+        return safeReply(
+            ctx,
+            `\`\`\`
+${esc(res.output || (res.ok ? 'Aktif' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    if (sub === 'disable') {
+        const name = parts[1];
+        if (!name)
+            return safeReply(ctx, 'Gunakan: `/mcp disable <nama_server>`', {
+                parse_mode: 'Markdown'
+            });
+        const res = await agy.mcpDisable(uctx, name);
+        return safeReply(
+            ctx,
+            `\`\`\`
+${esc(res.output || (res.ok ? 'Nonaktif' : 'Gagal'))}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    return safeReply(
+        ctx,
+        `Format:
+• \`/mcp list\`
+• \`/mcp add <nama> <commandOrUrl> [args...]\`
+• \`/mcp remove <nama>\``,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command(['files', 'ls', 'workspace'], async (ctx) => {
+    const dir = wsDir(ctx.chat.id);
+    const files = listFiles(dir);
+    if (!files.length)
+        return safeReply(
+            ctx,
+            `📁 Workspace masih kosong.
+\`${esc(dir)}\``,
+            { parse_mode: 'Markdown' }
+        );
+    const lines = files
+        .slice(0, 25)
+        .map(
+            (f) =>
+                `${f.isDir ? '📁' : '📄'} \`${esc(f.name)}\` — ${f.isDir ? 'dir' : humanSize(f.size)}`
+        )
+        .join('\n');
+    const more =
+        files.length > 25
+            ? `
+… +${files.length - 25} lainnya`
+            : '';
+    return safeReply(
+        ctx,
+        `📁 *Workspace:* \`${esc(dir)}\` (${files.length} berkas)
+
+${lines}${more}
+
+Ketik: \`/get <nama>\` untuk unduh, \`/cat <nama>\` untuk baca teks.`,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.command(['get', 'send', 'download'], async (ctx) => {
+    const arg = (ctx.message.text || '')
+        .split(/\s+/)
+        .slice(1)
+        .join(' ')
+        .trim()
+        .replace(/^["']|["']$/g, '');
+    if (!arg)
+        return safeReply(
+            ctx,
+            `Gunakan: \`/get <nama file>\`
+Lihat berkas: /files`,
+            { parse_mode: 'Markdown' }
+        );
+    const dir = wsDir(ctx.chat.id);
+    const target = path.resolve(dir, arg);
+    if (!target.startsWith(dir + path.sep) && target !== dir)
+        return safeReply(ctx, '⛔ Path tidak valid.');
+    try {
+        const st = fs.statSync(target);
+        if (st.isDirectory()) return safeReply(ctx, '⛔ Itu folder, bukan file.');
+        if (st.size > 45 * 1024 * 1024)
+            return safeReply(
+                ctx,
+                `⛔ Berkas terlalu besar (${humanSize(st.size)}), batas pengiriman Telegram ~50MB.`
+            );
+    } catch {
+        return safeReply(
+            ctx,
+            `⛔ Berkas tidak ditemukan: \`${esc(arg)}\`
+Periksa di /files`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    try {
+        await ctx.replyWithDocument(
+            { source: target, filename: path.basename(target) },
+            { caption: `📄 ${path.basename(target)} (${humanSize(fs.statSync(target).size)})` }
+        );
+    } catch (e) {
+        await safeReply(ctx, `⚠️ Gagal kirim file: ${esc(String(e).slice(0, 600))}`);
+    }
+});
+
+bot.command('cat', async (ctx) => {
+    const arg = (ctx.message.text || '')
+        .split(/\s+/)
+        .slice(1)
+        .join(' ')
+        .trim()
+        .replace(/^["']|["']$/g, '');
+    if (!arg)
+        return safeReply(ctx, 'Gunakan: `/cat <nama file>` (khusus teks)', {
+            parse_mode: 'Markdown'
+        });
+    const dir = wsDir(ctx.chat.id);
+    const target = path.resolve(dir, arg);
+    if (!target.startsWith(dir + path.sep) && target !== dir)
+        return safeReply(ctx, '⛔ Path tidak valid.');
+    try {
+        const st = fs.statSync(target);
+        if (st.size > 1024 * 1024)
+            return safeReply(
+                ctx,
+                `⛔ Berkas ${humanSize(st.size)} terlalu besar untuk /cat, gunakan /get untuk unduh.`
+            );
+        const txt = fs.readFileSync(target, 'utf8').slice(0, 3500);
+        return safeReply(
+            ctx,
+            `📄 \`${esc(arg)}\`:
+\`\`\`
+${esc(txt)}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    } catch (e) {
+        return safeReply(ctx, `⚠️ ${esc(String(e).slice(0, 600))}`);
+    }
+});
+
+bot.command('rm', async (ctx) => {
+    const arg = (ctx.message.text || '')
+        .split(/\s+/)
+        .slice(1)
+        .join(' ')
+        .trim()
+        .replace(/^["']|["']$/g, '');
+    if (!arg) return safeReply(ctx, 'Gunakan: `/rm <nama file>`', { parse_mode: 'Markdown' });
+    const dir = wsDir(ctx.chat.id);
+    const target = path.resolve(dir, arg);
+    if (!target.startsWith(dir + path.sep)) return safeReply(ctx, '⛔ Path tidak valid.');
+    try {
+        fs.rmSync(target, { recursive: true, force: true });
+        return safeReply(ctx, `🗑 Berkas dihapus: \`${esc(arg)}\``, { parse_mode: 'Markdown' });
+    } catch (e) {
+        return safeReply(ctx, `⚠️ Gagal menghapus: ${esc(String(e).slice(0, 600))}`);
+    }
+});
+
+bot.command('cancel', async (ctx) => {
+    const chatId = String(ctx.chat.id);
+    let didCancel = false;
+
+    if (activeProcesses.has(chatId)) {
+        const proc = activeProcesses.get(chatId);
+        try {
+            proc.cancel();
+        } catch {}
+        activeProcesses.delete(chatId);
+        busy.delete(chatId);
+        didCancel = true;
+    }
+
+    if (pendingLogins.has(chatId)) {
+        const pLogin = pendingLogins.get(chatId);
+        clearTimeout(pLogin._codeTimer);
+        try {
+            pLogin.kill();
+        } catch {}
+        pendingLogins.delete(chatId);
+        didCancel = true;
+    }
+
+    if (chatSteps.has(chatId)) {
+        chatSteps.delete(chatId);
+        providerDrafts.delete(chatId);
+        didCancel = true;
+    }
+
+    if (didCancel) {
+        return safeReply(ctx, '🛑 *Proses berhasil dibatalkan.*', { parse_mode: 'Markdown' });
+    }
+    return safeReply(ctx, 'ℹ️ Tidak ada proses yang sedang berjalan.');
+});
+
+bot.action('cancel_proc', async (ctx) => {
+    const chatId = String(ctx.chat.id);
+    if (activeProcesses.has(chatId)) {
+        const proc = activeProcesses.get(chatId);
+        try {
+            proc.cancel();
+        } catch {}
+        activeProcesses.delete(chatId);
+        busy.delete(chatId);
+        const msgId = ctx.callbackQuery?.message?.message_id;
+        if (msgId) {
+            await safeEdit(ctx, msgId, '🛑 *Proses dibatalkan oleh pengguna.*', {
+                parse_mode: 'Markdown'
+            });
+        } else {
+            await safeReply(ctx, '🛑 *Proses dibatalkan.*', { parse_mode: 'Markdown' });
+        }
+        return;
+    }
+    if (pendingLogins.has(chatId)) {
+        const pLogin = pendingLogins.get(chatId);
+        clearTimeout(pLogin._codeTimer);
+        try {
+            pLogin.kill();
+        } catch {}
+        pendingLogins.delete(chatId);
+        const msgId = ctx.callbackQuery?.message?.message_id;
+        if (msgId) {
+            await safeEdit(ctx, msgId, '🛑 *Sesi login dibatalkan.*', { parse_mode: 'Markdown' });
+        } else {
+            await safeReply(ctx, '🛑 *Sesi login dibatalkan.*', { parse_mode: 'Markdown' });
+        }
+        return;
+    }
+    return safeReply(ctx, 'ℹ️ Proses sudah selesai atau tidak ada yang aktif.');
+});
+
+bot.action('act:accept', async (ctx) => {
+    await safeReply(ctx, '✅ *Melanjutkan / Menerima rekomendasi…*', { parse_mode: 'Markdown' });
+    return handleAgyRequest(ctx, 'Ya, saya setuju. Lanjutkan dan jalankan perubahannya.');
+});
+
+bot.action('act:reject', async (ctx) => {
+    return safeReply(ctx, '❌ *Aksi dibatalkan.*', { parse_mode: 'Markdown' });
+});
+
+bot.action('act:files', async (ctx) => {
+    const dir = wsDir(ctx.chat.id);
+    const files = listFiles(dir);
+    if (!files.length)
+        return safeReply(
+            ctx,
+            `📁 Workspace masih kosong.
+\`${esc(dir)}\``,
+            { parse_mode: 'Markdown' }
+        );
+    const lines = files
+        .slice(0, 15)
+        .map(
+            (f) =>
+                `${f.isDir ? '📁' : '📄'} \`${esc(f.name)}\` (${f.isDir ? 'dir' : humanSize(f.size)})`
+        )
+        .join('\n');
+    return safeReply(
+        ctx,
+        `📁 *Workspace:* \`${esc(dir)}\`
+
+${lines}
+
+Unduh: /get <nama>`,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.action('act:new', async (ctx) => {
+    const k = String(ctx.chat.id);
+    const old = sessions[k] || {};
+    sessions[k] = {
+        history: [],
+        model: old.model || DEFAULT_MODEL,
+        mode: old.mode || DEFAULT_MODE,
+        effort: old.effort || DEFAULT_EFFORT,
+        agent: old.agent || null,
+        conversationId: null,
+        createdAt: Date.now()
+    };
+    persist();
+    return safeReply(ctx, '🧹 Riwayat percakapan telah dibersihkan. Memulai sesi baru.');
+});
+
+async function sendOwnerPanel(ctx) {
+    if (!isOwner(ctx)) {
+        return safeReply(ctx, '⛔ Panel ini khusus untuk Owner.');
+    }
+    const isPub = getIsPublic();
+    const allUsers = users.getAllUserIds();
+    const accList = accounts.listAccounts(getContext(ctx));
+    const activeAcc = accounts.getActiveAccount(getContext(ctx));
+
+    const text =
+        `👑 <b>PANEL OWNER ${escHtml(BOT_NAME.toUpperCase())}</b>
+
+` +
+        `<blockquote>` +
+        `• <b>Nama Bot:</b> <code>${escHtml(BOT_NAME)}</code>
+` +
+        `• <b>Watermark Chat:</b> <code>${escHtml(CHAT_WATERMARK || '(Nonaktif)')}</code>
+` +
+        `• <b>Mode Akses Bot:</b> ${isPub ? '🟢 <b>PUBLIC</b> (Semua pengguna bisa akses)' : '🔴 <b>PRIVATE</b> (Hanya ALLOWED_USERS)'}
+` +
+        `• <b>Total Pengguna Terdaftar:</b> <code>${allUsers.length} user</code>
+` +
+        `• <b>Akun Antigravity:</b> <code>${escHtml(activeAcc?.email || 'Belum ada')}</code> (${accList.length} akun)
+` +
+        `• <b>Model Global:</b> <code>${escHtml(providers.getActivePublic().model)}</code>
+` +
+        `• <b>Owner ID:</b> <code>${escHtml(OWNER_ID)}</code>` +
+        `</blockquote>
+
+` +
+        `Pilih pengaturan di bawah untuk mengubah mode atau broadcast ke semua user:`;
+
+    const keyboard = Markup.inlineKeyboard([
+        [
+            isPub
+                ? {
+                      ...Markup.button.callback(
+                          '🔴 Matikan Public (Private Mode)',
+                          'owner:set_public:no'
+                      ),
+                      style: 'danger'
+                  }
+                : {
+                      ...Markup.button.callback(
+                          '🟢 Hidupkan Public (Semua Akses)',
+                          'owner:set_public:yes'
+                      ),
+                      style: 'success'
+                  }
+        ],
+        [
+            { ...Markup.button.callback('🔌 AI Provider', 'owner:providers'), style: 'primary' },
+            { ...Markup.button.callback('📢 Broadcast', 'owner:broadcast'), style: 'primary' }
+        ],
+        [{ ...Markup.button.callback('🔙 Kembali ke Menu', 'act:back_menu'), style: 'danger' }]
+    ]);
+
+    if (ctx.callbackQuery?.message?.message_id) {
+        return safeEdit(ctx, ctx.callbackQuery.message.message_id, text, {
+            parse_mode: 'HTML',
+            ...keyboard
+        });
+    }
+    return safeReply(ctx, text, { parse_mode: 'HTML', ...keyboard });
+}
+
+async function executeBroadcast(ctx, messageOrText, opts = {}) {
+    if (!isOwner(ctx)) return safeReply(ctx, '⛔ Hanya owner yang dapat melakukan broadcast.');
+    const allUserIds = [...new Set([...users.getAllUserIds(), ...ALLOWED])].filter(Boolean);
+    if (!allUserIds.length) {
+        return safeReply(ctx, '⚠️ Tidak ada pengguna terdaftar untuk menerima broadcast.');
+    }
+
+    const raw = (messageOrText || '').trim();
+    const watermark = '📢 *Broadcast dari Creator*';
+    const broadcastBody = raw
+        ? `${raw}
+
+${watermark}`
+        : watermark;
+
+    const watermarkPlain = '📢 Broadcast dari Creator';
+    const broadcastBodyPlain = raw
+        ? `${raw}
+
+${watermarkPlain}`
+        : watermarkPlain;
+
+    const waitMsg = await safeReply(
+        ctx,
+        `📢 Memulai broadcast ke *${allUserIds.length}* pengguna…`,
+        { parse_mode: 'Markdown' }
+    );
+    let success = 0;
+    let failed = 0;
+
+    for (const uid of allUserIds) {
+        try {
+            if (opts.photoId) {
+                await ctx.telegram
+                    .sendPhoto(uid, opts.photoId, {
+                        caption: broadcastBody.slice(0, 1020),
+                        parse_mode: 'Markdown'
+                    })
+                    .catch(async () => {
+                        await ctx.telegram.sendPhoto(uid, opts.photoId, {
+                            caption: broadcastBodyPlain.slice(0, 1020)
+                        });
+                    });
+            } else {
+                await ctx.telegram
+                    .sendRichMessage(uid, {
+                        markdown: broadcastBody
+                    })
+                    .catch(async () => {
+                        await ctx.telegram.sendMessage(uid, broadcastBodyPlain);
+                    });
+            }
+            success++;
+        } catch (err) {
+            failed++;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+    }
+
+    return safeEdit(
+        ctx,
+        waitMsg.message_id,
+        `✅ *Broadcast Selesai Dikirim!*
+
+` +
+            `• Berhasil terkirim: *${success}* user
+` +
+            `• Gagal / Ditolak / Diblokir: *${failed}* user
+` +
+            `• Total sasaran: *${allUserIds.length}* user`,
+        { parse_mode: 'Markdown' }
+    );
+}
+
+bot.command('owner', sendOwnerPanel);
+
+bot.command('broadcast', async (ctx) => {
+    if (!isOwner(ctx)) return safeReply(ctx, '⛔ Perintah ini khusus untuk Owner.');
+    const text = ctx.message.text.replace(/^\/broadcast(@\w+)?\s*/i, '').trim();
+    if (!text) {
+        chatSteps.set(String(ctx.chat.id), 'awaiting_broadcast');
+        return safeReply(
+            ctx,
+            `📢 *Kirim Pesan Broadcast*
+
+` +
+                `Silakan kirimkan teks atau media yang ingin di-broadcast ke semua pengguna bot.
+` +
+                `Ketik \`/cancel\` untuk membatalkan.`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    return executeBroadcast(ctx, text);
+});
+
+bot.action('act:owner', sendOwnerPanel);
+
+function flattenAllProviderModels() {
+    const combined = [];
+    for (const item of providers.listProviders()) {
+        for (const model of item.models) {
+            combined.push({ providerId: item.id, providerName: item.name, model });
+        }
+    }
+    return combined;
+}
+
+async function sendProviderPanel(ctx) {
+    const active = providers.getActivePublic();
+    const list = providers.listProviders();
+    const summary = list.length
+        ? list
+              .map(
+                  (item, index) =>
+                      `${index + 1}. <b>${escHtml(item.name)}</b> · <code>${escHtml(item.id)}</code> · ${item.models.length} model`
+              )
+              .join('\n')
+        : 'Belum ada custom provider.';
+    const keyboard = gridRows([
+        { ...Markup.button.callback('➕ Add Provider', 'provider:add'), style: 'success' },
+        { ...Markup.button.callback('📋 Provider List', 'provider:list'), style: 'primary' },
+        { ...Markup.button.callback('📜 Semua Model', 'provider:allmodels:1'), style: 'primary' },
+        { ...Markup.button.callback('🧪 Test Active', 'provider:test'), style: 'primary' },
+        {
+            ...Markup.button.callback('🔄 Refresh Models', 'provider:refresh_active'),
+            style: 'primary'
+        },
+        { ...Markup.button.callback('⚙️ AGY Native', 'provider:native'), style: 'primary' }
+    ]);
+    keyboard.push([{ ...Markup.button.callback('✖ Close', 'provider:close'), style: 'danger' }]);
+
+    const text = `<b>🔌 AI Provider Manager</b>
+
+<b>Global Provider:</b> ${escHtml(active.providerName)}
+<b>Global Model:</b> <code>${escHtml(active.model)}</code>
+
+<b>Saved Providers (${list.length})</b>
+${summary}
+
+<i>Semua pengguna mengikuti model global pilihan owner. API Key tidak ditampilkan.</i>`;
+
+    return safeReply(ctx, text, {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard(keyboard)
+    });
+}
+
+bot.action('owner:providers', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    return sendProviderPanel(ctx);
+});
+
+bot.action('provider:add', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    providerDrafts.set(String(ctx.chat.id), {});
+    chatSteps.set(String(ctx.chat.id), 'provider_name');
+    const text = `<b>➕ Add AI Provider</b>
+
+Kirim nama provider.
+Contoh: <code>Maika Gateway</code>
+
+/cancel untuk membatalkan.`;
+    return safeReply(ctx, text, { parse_mode: 'HTML' });
+});
+
+bot.action('provider:list', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    const items = providers.listProviders();
+    if (!items.length) return safeReply(ctx, 'Belum ada provider tersimpan.');
+    const rows = gridRows(
+        items.map((item) => ({
+            ...Markup.button.callback(
+                `${item.name} (${item.models.length})`,
+                `provider:detail:${item.id}:1`
+            ),
+            style: 'primary'
+        }))
+    );
+    rows.push([{ ...Markup.button.callback('⬅️ Back', 'owner:providers'), style: 'danger' }]);
+    const text = `<b>📋 Saved Providers (${items.length})</b>
+
+Pilih provider untuk melihat model dan pengaturan.`;
+    return safeReply(ctx, text, {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard(rows)
+    });
+});
+
+bot.action(/^provider:detail:([a-zA-Z0-9_-]+)(?::(\d+))?$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    const item = providers.listProviders().find((entry) => entry.id === ctx.match[1]);
+    if (!item) return safeReply(ctx, 'Provider tidak ditemukan.');
+
+    const indexed = item.models.map((model, index) => ({ model, index }));
+    const { items, page, totalPages } = paginateList(indexed, ctx.match[2]);
+
+    const rows = gridRows(
+        items.map(({ model, index }) => ({
+            ...Markup.button.callback(model.slice(0, 48), `provider:choose:${item.id}:${index}`),
+            style: 'primary'
+        }))
+    );
+    const nav = paginationRow((p) => `provider:detail:${item.id}:${p}`, page, totalPages);
+    if (nav.length) rows.push(nav);
+    rows.push(
+        ...gridRows([
+            {
+                ...Markup.button.callback('📜 Lihat Semua Model', `provider:models:${item.id}:1`),
+                style: 'primary'
+            },
+            {
+                ...Markup.button.callback('🔄 Refresh Models', `provider:refresh:${item.id}`),
+                style: 'primary'
+            },
+            {
+                ...Markup.button.callback('🗑 Remove Provider', `provider:remove:${item.id}`),
+                style: 'danger'
+            },
+            { ...Markup.button.callback('⬅️ Back', 'provider:list'), style: 'danger' }
+        ])
+    );
+    const text = `<b>🔌 ${escHtml(item.name)}</b>
+ID: <code>${escHtml(item.id)}</code>
+Models: ${item.models.length}${totalPages > 1 ? ` · Halaman ${page}/${totalPages}` : ''}
+
+Pilih model untuk menjadikannya model global:`;
+    return safeReply(ctx, text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+});
+
+bot.action(/^provider:models:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    const item = providers.listProviders().find((entry) => entry.id === ctx.match[1]);
+    if (!item) return safeReply(ctx, 'Provider tidak ditemukan.');
+    if (!item.models.length) {
+        return safeReply(
+            ctx,
+            `Provider <b>${escHtml(item.name)}</b> belum punya model tersimpan. Gunakan Refresh Models dahulu.`,
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    const { items, page, totalPages, total } = paginateList(item.models, ctx.match[2]);
+    const rowsText = items.map(
+        (model, i) => `${(page - 1) * MODELS_PAGE_SIZE + i + 1}. <code>${escHtml(model)}</code>`
+    );
+
+    const nav = paginationRow((p) => `provider:models:${item.id}:${p}`, page, totalPages);
+    const keyboard = [];
+    if (nav.length) keyboard.push(nav);
+    keyboard.push([
+        { ...Markup.button.callback('⬅️ Back', `provider:detail:${item.id}:1`), style: 'danger' }
+    ]);
+
+    const text = `<b>📜 Semua Model — ${escHtml(item.name)} (${total})</b>
+Halaman ${page}/${totalPages}
+
+${rowsText.join('\n')}`;
+    return safeReply(ctx, text, {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard(keyboard)
+    });
+});
+
+bot.action(/^provider:allmodels:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    const combined = flattenAllProviderModels();
+    if (!combined.length) {
+        return safeReply(
+            ctx,
+            'Belum ada model tersimpan dari provider manapun. Tambah provider lalu Refresh Models dahulu.',
+            {
+                ...Markup.inlineKeyboard([
+                    [{ ...Markup.button.callback('⬅️ Back', 'owner:providers'), style: 'danger' }]
+                ])
+            }
+        );
+    }
+
+    const { items, page, totalPages, total } = paginateList(combined, ctx.match[1]);
+    const rowsText = items.map((entry, i) => {
+        const num = (page - 1) * MODELS_PAGE_SIZE + i + 1;
+        return `${num}. <b>${escHtml(entry.providerName)}</b> · <code>${escHtml(entry.model)}</code>`;
+    });
+
+    const nav = paginationRow((p) => `provider:allmodels:${p}`, page, totalPages);
+    const keyboard = [];
+    if (nav.length) keyboard.push(nav);
+    keyboard.push([{ ...Markup.button.callback('⬅️ Back', 'owner:providers'), style: 'danger' }]);
+
+    const text = `<b>📜 Semua Model — Semua Provider (${total})</b>
+Halaman ${page}/${totalPages}
+
+${rowsText.join('\n')}`;
+    return safeReply(ctx, text, {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard(keyboard)
+    });
+});
+
+bot.action(/^provider:choose:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        const item = providers.listProviders().find((entry) => entry.id === ctx.match[1]);
+        const model = item?.models[Number(ctx.match[2])];
+        if (!model) throw new Error('Model tidak ditemukan. Refresh daftar model lalu coba lagi.');
+        const selected = providers.setActiveCustom(ctx.match[1], model);
+        try {
+            await ctx.answerCbQuery('Global model updated');
+        } catch {}
+        const text = `✅ Model global diubah
+Provider: <b>${escHtml(selected.providerName)}</b>
+Model: <code>${escHtml(selected.model)}</code>`;
+        return safeReply(ctx, text, { parse_mode: 'HTML' });
+    } catch (error) {
+        try {
+            await ctx.answerCbQuery('Gagal memilih model');
+        } catch {}
+        return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+    }
+});
+
+bot.action(/^provider:refresh:([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery('Refreshing models...');
+    } catch {}
+    const result = await providers.fetchModels(ctx.match[1]);
+    if (!result.ok) return safeReply(ctx, `⚠️ Refresh gagal: ${esc(result.error)}`);
+    return safeReply(
+        ctx,
+        `✅ Model diperbarui. Ditemukan ${result.models.length} model. Buka Provider List untuk memilih.`,
+        {
+            ...Markup.inlineKeyboard([
+                [Markup.button.callback('📋 Provider List', 'provider:list')]
+            ])
+        }
+    );
+});
+
+bot.action('provider:refresh_active', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    const active = providers.getActivePublic();
+    if (!active.providerId) return safeReply(ctx, 'Model aktif menggunakan AGY Native.');
+    try {
+        await ctx.answerCbQuery('Refreshing models...');
+    } catch {}
+    const result = await providers.fetchModels(active.providerId);
+    return safeReply(
+        ctx,
+        result.ok
+            ? `✅ ${result.models.length} model berhasil diperbarui.`
+            : `⚠️ ${esc(result.error)}`
+    );
+});
+
+bot.action('provider:test', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    const active = providers.getActivePublic();
+    if (!active.providerId) return safeReply(ctx, 'Model aktif menggunakan AGY Native.');
+    try {
+        await ctx.answerCbQuery('Testing provider...');
+    } catch {}
+    const result = await providers.testConnection(active.providerId);
+    return safeReply(ctx, result.ok ? `✅ ${esc(result.message)}` : `⚠️ ${esc(result.error)}`);
+});
+
+bot.action('provider:native', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        const selected = providers.setActiveAgy(DEFAULT_MODEL);
+        try {
+            await ctx.answerCbQuery('Switched to AGY Native');
+        } catch {}
+        const text = `✅ Kembali ke AGY Native
+Model global: <code>${escHtml(selected.model)}</code>`;
+        return safeReply(ctx, text, { parse_mode: 'HTML' });
+    } catch (error) {
+        return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+    }
+});
+
+bot.action(/^provider:remove:([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    const removed = providers.removeProvider(ctx.match[1]);
+    try {
+        await ctx.answerCbQuery(removed ? 'Provider removed' : 'Provider not found');
+    } catch {}
+    return safeReply(
+        ctx,
+        removed
+            ? '🗑 Provider dihapus. Model global akan kembali ke AGY Native jika provider tersebut sedang aktif.'
+            : 'Provider tidak ditemukan.'
+    );
+});
+
+bot.action('provider:close', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    try {
+        await ctx.deleteMessage();
+    } catch {}
+});
+
+bot.action(/^owner:set_public:(yes|no)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    const wantPublic = ctx.match[1] === 'yes';
+    setIsPublic(wantPublic);
+    const statusStr = wantPublic ? '🟢 Mode Public diaktifkan!' : '🔴 Mode Private diaktifkan!';
+    try {
+        await ctx.answerCbQuery(statusStr);
+    } catch {}
+    return sendOwnerPanel(ctx);
+});
+
+bot.action('owner:broadcast', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    chatSteps.set(String(ctx.chat.id), 'awaiting_broadcast');
+    return safeReply(
+        ctx,
+        `📢 *Kirim Pesan Broadcast*
+
+` +
+            `Silakan kirimkan teks atau media yang ingin di-broadcast ke semua pengguna bot sekarang.
+` +
+            `Ketik \`/cancel\` untuk membatalkan.`,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.action('act:back_menu', async (ctx) => {
+    if (ctx.callbackQuery?.message) {
+        try {
+            await ctx.telegram.deleteMessage(ctx.chat.id, ctx.callbackQuery.message.message_id);
+        } catch {}
+    }
+    return sendMenuCard(ctx);
+});
+
+async function startLoginFlow(ctx, isAddAccount = false) {
+    const chatId = String(ctx.chat.id);
+    const uctx = getContext(ctx);
+    if (pendingLogins.has(chatId)) {
+        return safeReply(
+            ctx,
+            '⏳ Sesi login masih menunggu. Tempel kode `4/0AX...` atau kirim /cancel untuk batal.',
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const titlePrefix = isAddAccount
+        ? '➕ *Tambah Akun Google Antigravity Cadangan*'
+        : '🔐 *Login Google Antigravity*';
+    const intro = await safeReply(ctx, '⏳ Menyiapkan sesi OAuth Google Antigravity…');
+
+    let login;
+    try {
+        login = agy.startLoginPTY({ userContext: uctx, isNewAccount: isAddAccount });
+    } catch (e) {
+        return safeEdit(
+            ctx,
+            intro.message_id,
+            `⚠️ Gagal memulai proses PTY: ${esc(String(e).slice(0, 800))}`
+        );
+    }
+
+    login.isAddAccount = isAddAccount;
+    login.userContext = uctx;
+    pendingLogins.set(chatId, login);
+
+    const url = await login.waitUrl(9000);
+    if (!url) {
+        login.kill();
+        pendingLogins.delete(chatId);
+        const q = await agy.getQuota(uctx).catch(() => null);
+        if (q?.ok && !isAddAccount)
+            return safeEdit(
+                ctx,
+                intro.message_id,
+                '✅ Akun sudah login dan kuota aktif (/quota OK). Tidak perlu login ulang.'
+            );
+        return safeEdit(
+            ctx,
+            intro.message_id,
+            `⚠️ Gagal menangkap URL autentikasi (timeout).
+
+` +
+                `Pastikan utilitas \`script\` terpasang di sistem (\`which script\`).
+` +
+                `Raw buffer:
+\`\`\`
+${esc(login.buf).slice(0, 1500)}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const codeTimer = setTimeout(async () => {
+        if (!pendingLogins.has(chatId)) return;
+        pendingLogins.delete(chatId);
+        try {
+            login.kill();
+        } catch {}
+        try {
+            await safeReply(
+                ctx,
+                '⌛ Batas waktu login habis (60s). Jalankan /login lagi untuk membuat tautan baru.'
+            );
+        } catch {}
+    }, 75_000);
+    login._codeTimer = codeTimer;
+
+    const loginKeyboard = Markup.inlineKeyboard([
+        [{ ...Markup.button.url('🔗 Login dengan Google Antigravity', url), style: 'primary' }],
+        [{ ...Markup.button.callback('❌ Batal Login', 'cancel_proc'), style: 'danger' }]
+    ]);
+
+    await safeEdit(
+        ctx,
+        intro.message_id,
+        `${titlePrefix}
+
+` +
+            `1. Klik tombol *Login dengan Google Antigravity* di bawah ini.
+` +
+            `2. Masuk menggunakan akun Google ${isAddAccount ? 'cadangan ' : ''}yang memiliki langganan Antigravity.
+` +
+            `3. Salin *kode autentikasi* (\`4/0AX...\`) atau *seluruh URL callback* (\`https://antigravity.google/oauth-callback?code=4/...\`).
+` +
+            `4. Kirimkan langsung ke chat ini dalam 60 detik.`,
+        { parse_mode: 'Markdown', disable_web_page_preview: true, ...loginKeyboard }
+    );
+
+    login
+        .waitResult(70_000)
+        .then(async (res) => {
+            if (!pendingLogins.has(chatId)) return;
+            clearTimeout(codeTimer);
+            pendingLogins.delete(chatId);
+            const q = await agy.getQuota(uctx).catch(() => ({ ok: false }));
+            if (q.ok) {
+                const saveRes = accounts.saveCurrentTokenAsAccount(uctx);
+                const email = saveRes.account?.email || 'Akun Google';
+                if (isAddAccount) {
+                    await safeReply(
+                        ctx,
+                        `✅ *Akun Google Cadangan Berhasil Ditambahkan!*
+
+` +
+                            `• Email: \`${esc(email)}\`
+` +
+                            `• Status: \`Ready\`
+` +
+                            `• Total Terdaftar: \`${saveRes.totalAccounts || 1}\` akun
+
+` +
+                            `Fitur *Auto-Failover* aktif: Jika akun aktif kamu mencapai batas kuota, bot akan otomatis beralih ke akun ini! ✨`,
+                        { parse_mode: 'Markdown' }
+                    );
+                } else {
+                    await safeReply(
+                        ctx,
+                        `✅ *Login Berhasil!*
+
+` +
+                            `• Akun: \`${esc(email)}\`
+
+` +
+                            `\`\`\`
+${esc(String(q.j?.response || 'Kuota OK')).slice(0, 1500)}
+\`\`\``,
+                        { parse_mode: 'Markdown' }
+                    );
+                }
+            } else {
+                await safeReply(
+                    ctx,
+                    `Proses login selesai (exit ${res.code}).
+\`\`\`
+${esc(res.out).slice(0, 2000)}
+\`\`\`
+` +
+                        (q.error
+                            ? `
+Cek Kuota: \`${esc(String(q.error).slice(0, 500))}\``
+                            : ''),
+                    { parse_mode: 'Markdown' }
+                );
+            }
+        })
+        .catch(async (e) => {
+            clearTimeout(codeTimer);
+            pendingLogins.delete(chatId);
+            await safeReply(ctx, `⚠️ Kendala saat login: ${esc(String(e).slice(0, 800))}`);
+        });
+}
+
+bot.command('login', async (ctx) => {
+    const arg = (ctx.message.text || '').split(/\s+/)[1]?.toLowerCase();
+    const isForce = arg === 'force' || arg === 'new' || arg === 'ulang';
+    return startLoginFlow(ctx, isForce);
+});
+bot.command(['addaccount', 'addacc'], async (ctx) => startLoginFlow(ctx, true));
+
+bot.command(['listaccount', 'listaccounts', 'accounts', 'accs'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const accList = accounts.listAccounts(uctx);
+    if (!accList.length) {
+        return safeReply(
+            ctx,
+            'Belum ada akun Antigravity yang terdaftar. Jalankan /login atau /addaccount.',
+            { parse_mode: 'Markdown' }
+        );
+    }
+
+    const rows = accList
+        .map((a) => {
+            const isAct = a.isActive ? '🟢 *(Aktif)*' : '⚪ *(Cadangan)*';
+            const statusText = a.status === 'limited' ? '🔴 Limit Kuota' : '✅ Ready';
+            return `${a.index}. ${isAct} \`${esc(a.email)}\`
+   • Status: ${statusText}`;
+        })
+        .join('\n\n');
+
+    const keyboard = Markup.inlineKeyboard([
+        [
+            { ...Markup.button.callback('➕ Tambah Akun', 'act:addaccount'), style: 'success' },
+            { ...Markup.button.callback('🔄 Cek Kuota', 'act:quota'), style: 'primary' }
+        ]
+    ]);
+
+    return safeReply(
+        ctx,
+        `👥 *Daftar Akun Antigravity (${accList.length} Akun):*
+
+` +
+            `${rows}
+
+` +
+            `_⚡ Auto-Failover:_ Aktif (Otomatis ganti akun jika limit)
+` +
+            `_Ganti manual:_ \`/switchaccount <nomor|email>\`
+` +
+            `_Hapus akun:_ \`/delaccount <nomor|email>\``,
+        { parse_mode: 'Markdown', ...keyboard }
+    );
+});
+
+bot.command(['switchaccount', 'switchacc'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    if (!arg) {
+        return safeReply(
+            ctx,
+            `Gunakan: \`/switchaccount <nomor|email>\`
+Lihat daftar akun: /listaccount`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    const res = accounts.switchAccount(uctx, arg);
+    if (!res.ok) {
+        return safeReply(
+            ctx,
+            `⚠️ ${esc(res.error)}
+Lihat daftar: /listaccount`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    return safeReply(ctx, `✅ *Akun aktif berhasil dialihkan ke:* \`${esc(res.account.email)}\``, {
+        parse_mode: 'Markdown'
+    });
+});
+
+bot.command(['delaccount', 'delacc', 'rmaccount'], async (ctx) => {
+    const uctx = getContext(ctx);
+    const arg = (ctx.message.text || '').split(/\s+/).slice(1).join(' ').trim();
+    if (!arg) {
+        return safeReply(
+            ctx,
+            `Gunakan: \`/delaccount <nomor|email>\`
+Lihat daftar akun: /listaccount`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    const res = accounts.removeAccount(uctx, arg);
+    if (!res.ok) {
+        return safeReply(
+            ctx,
+            `⚠️ ${esc(res.error)}
+Lihat daftar: /listaccount`,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    return safeReply(
+        ctx,
+        `🗑 Akun \`${esc(res.removed.email)}\` berhasil dihapus. (Tersisa ${res.totalAccounts} akun terdaftar)`,
+        { parse_mode: 'Markdown' }
+    );
+});
+
+bot.action('act:addaccount', async (ctx) => {
+    return startLoginFlow(ctx, true);
+});
+
+bot.action('act:quota', async (ctx) => {
+    const uctx = getContext(ctx);
+    const m = await safeReply(ctx, '⏳ Memeriksa kuota…');
+    const q = await agy.getQuota(uctx);
+    if (q.ok) {
+        const detail = q.j?.response
+            ? String(q.j.response).slice(0, 3000)
+            : JSON.stringify(q.j, null, 2).slice(0, 3000);
+        return safeEdit(
+            ctx,
+            m.message_id,
+            `✅ *Informasi Kuota:*
+\`\`\`
+${esc(detail)}
+\`\`\``,
+            { parse_mode: 'Markdown' }
+        );
+    }
+    return safeEdit(ctx, m.message_id, `⚠️ Gagal cek kuota: \`${esc(q.error)}\``, {
+        parse_mode: 'Markdown'
+    });
+});
+
+async function saveFileFromCtx(ctx) {
+    const dir = wsDir(ctx.chat.id);
+    let fileId = null,
+        fileName = null;
+
+    const m = ctx.message;
+    if (m.document) {
+        fileId = m.document.file_id;
+        fileName = m.document.file_name || `file-${Date.now()}`;
+    } else if (m.photo) {
+        const p = m.photo[m.photo.length - 1];
+        fileId = p.file_id;
+        fileName = `photo-${Date.now()}.jpg`;
+    } else if (m.video) {
+        fileId = m.video.file_id;
+        fileName = m.video.file_name || `video-${Date.now()}.mp4`;
+    } else if (m.animation) {
+        fileId = m.animation.file_id;
+        fileName = m.animation.file_name || `anim-${Date.now()}.mp4`;
+    } else if (m.audio) {
+        fileId = m.audio.file_id;
+        fileName = m.audio.file_name || `audio-${Date.now()}.mp3`;
+    } else if (m.voice) {
+        fileId = m.voice.file_id;
+        fileName = `voice-${Date.now()}.ogg`;
+    } else if (m.video_note) {
+        fileId = m.video_note.file_id;
+        fileName = `videonote-${Date.now()}.mp4`;
+    } else if (m.sticker) {
+        fileId = m.sticker.file_id;
+        const ext = m.sticker.is_video ? 'webm' : m.sticker.is_animated ? 'tgs' : 'webp';
+        fileName = `sticker-${Date.now()}.${ext}`;
+    } else return null;
+
+    const link = await ctx.telegram.getFileLink(fileId);
+    const res = await fetch(link.href);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const safe = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    let dest = path.join(dir, safe);
+    let i = 1;
+    while (fs.existsSync(dest)) {
+        const ext = path.extname(safe),
+            base = path.basename(safe, ext);
+        dest = path.join(dir, `${base}_${i}${ext}`);
+        i++;
+    }
+    fs.writeFileSync(dest, buf);
+    return { dest, fileName: path.basename(dest), size: buf.length, href: link.href };
+}
+
+async function handleAgyRequest(ctx, userText, opts = {}) {
+    const chatId = String(ctx.chat.id);
+    if (busy.has(chatId)) {
+        await safeReply(
+            ctx,
+            '⏳ Masih memproses permintaan sebelumnya. Gunakan /cancel jika ingin membatalkan.'
+        );
+        return;
+    }
+    busy.add(chatId);
+
+    const uctx = getContext(ctx);
+    const s = getSession(chatId);
+    const dir = wsDir(chatId);
+    const startMs = Date.now();
+    const activeSelection = providers.getActive();
+    const model = activeSelection.model || DEFAULT_MODEL;
+    s.model = model;
+
+    const tgCtx = buildTelegramContext(ctx, dir, s);
+    const extra = opts.fileHint
+        ? `
+[BERKAS] ${opts.fileHint}
+`
+        : '';
+    const histSlice = s.history.slice(-20);
+    let prompt;
+    if (!histSlice.length) {
+        prompt = `${tgCtx}
+${extra}
+User: ${userText}`;
+    } else {
+        const conv = histSlice
+            .map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.content}`)
+            .join('\n\n');
+        prompt = `${tgCtx}
+Riwayat percakapan:
+${conv}
+${extra}
+User: ${userText}
+Assistant:`;
+    }
+
+    const cancelKeyboard = Markup.inlineKeyboard([
+        [{ ...Markup.button.callback('🛑 Batalkan', 'cancel_proc'), style: 'danger' }]
+    ]);
+
+    let msg = null;
+    try {
+        msg = await safeReply(ctx, '💭 Sedang memikir.', { ...cancelKeyboard, replaceable: false });
+    } catch {}
+
+    let full = '';
+    let currentTool = null;
+    let toolCalls = [];
+    let lastEdit = 0;
+    let isDone = false;
+    let dotCount = 0;
+    let isEditing = false;
+
+    const scheduleProgressEdit = async () => {
+        if (isDone || !msg || isEditing) return;
+        const now = Date.now();
+        if (now - lastEdit < 1000) return;
+        lastEdit = now;
+        isEditing = true;
+
+        let content = '';
+        const dots = '.'.repeat((dotCount % 6) + 1);
+        if (full) {
+            const snippet = full.slice(0, 3600);
+            const toolNote = currentTool
+                ? `
+
+_⚡ Tool: \`${esc(currentTool)}\`…_`
+                : '';
+            content = snippet + toolNote;
+        } else if (currentTool) {
+            content = `💭 *Sedang memikir${dots}*
+⚡ Menjalankan: \`${esc(currentTool)}\``;
+        } else {
+            content = `💭 *Sedang memikir${dots}*`;
+        }
+
+        try {
+            await ctx.telegram.editMessageText(ctx.chat.id, msg.message_id, undefined, undefined, {
+                rich_message: { markdown: content },
+                ...cancelKeyboard
+            });
+        } catch (err) {
+            if (err.message && err.message.includes('message is not modified')) return;
+            try {
+                await ctx.telegram.editMessageText(
+                    ctx.chat.id,
+                    msg.message_id,
+                    undefined,
+                    content.replace(/[*_`]/g, ''),
+                    cancelKeyboard
+                );
+            } catch {}
+        } finally {
+            isEditing = false;
+        }
+    };
+
+    const progressInterval = setInterval(() => {
+        if (isDone) {
+            clearInterval(progressInterval);
+            return;
+        }
+        dotCount++;
+        scheduleProgressEdit();
+    }, 1200);
+
+    try {
+        let runner;
+        let res;
+
+        if (activeSelection.type === 'custom') {
+            const controller = new AbortController();
+            const messages = [
+                { role: 'system', content: tgCtx },
+                ...histSlice.map((item) => ({
+                    role: item.role === 'assistant' ? 'assistant' : 'user',
+                    content: String(item.content || '')
+                })),
+                {
+                    role: 'user',
+                    content: `${extra}
+${userText}`.trim()
+                }
+            ];
+            runner = {
+                cancel: () => controller.abort(),
+                promise: providers.chatCompletion({
+                    selection: activeSelection,
+                    messages,
+                    signal: controller.signal
+                })
+            };
+            activeProcesses.set(chatId, runner);
+            res = await runner.promise;
+        } else {
+            runner = agy.runPrompt({
+                userContext: uctx,
+                prompt,
+                workspaceDir: dir,
+                model,
+                mode: s.mode,
+                effort: s.effort,
+                agent: s.agent,
+                onDelta: (delta, acc) => {
+                    full = acc;
+                    scheduleProgressEdit();
+                },
+                onTool: (name) => {
+                    currentTool = name;
+                    if (!toolCalls.includes(name)) toolCalls.push(name);
+                    scheduleProgressEdit();
+                }
+            });
+            activeProcesses.set(chatId, runner);
+            res = await runner;
+        }
+
+        isDone = true;
+        clearInterval(progressInterval);
+        activeProcesses.delete(chatId);
+        busy.delete(chatId);
+
+        if (res.cancelled) {
+            if (msg)
+                await safeEdit(ctx, msg.message_id, '🛑 *Proses dibatalkan oleh pengguna.*', {
+                    parse_mode: 'Markdown'
+                });
+            return;
+        }
+
+        if (res.needLogin) {
+            if (msg)
+                await safeEdit(
+                    ctx,
+                    msg.message_id,
+                    `🔐 Belum login Antigravity. Jalankan /login terlebih dahulu.
+\`${esc(res.error).slice(0, 800)}\``,
+                    { parse_mode: 'Markdown' }
+                );
+            else
+                await safeReply(
+                    ctx,
+                    `🔐 Belum login. Jalankan /login terlebih dahulu.
+${esc(res.error).slice(0, 800)}`
+                );
+            return;
+        }
+
+        const isRateLimited =
+            activeSelection.type !== 'custom' &&
+            (res.quota ||
+                /quota|rate limit|resource_exhausted|429|limit reached|out of credits/i.test(
+                    res.error || ''
+                ));
+        if (isRateLimited) {
+            const currentAcc = accounts.getActiveAccount(uctx);
+            if (currentAcc) {
+                accounts.markAccountLimited(uctx, currentAcc.id);
+            }
+            const next = accounts.getNextAvailableAccount(uctx, currentAcc?.id);
+            if (next.ok) {
+                const switchText = `⚠️ *Akun \`${esc(currentAcc?.email || 'utama')}\` mencapai limit kuota.*
+🔄 *Otomatis beralih ke akun cadangan: \`${esc(next.account.email)}\`…*`;
+                if (msg) {
+                    try {
+                        await safeEdit(ctx, msg.message_id, switchText, {
+                            parse_mode: 'Markdown',
+                            replaceable: false
+                        });
+                    } catch {}
+                } else {
+                    try {
+                        await safeReply(ctx, switchText, { parse_mode: 'Markdown' });
+                    } catch {}
+                }
+                await new Promise((r) => setTimeout(r, 1200));
+                return handleAgyRequest(ctx, userText, { ...opts, retriedWithNextAccount: true });
+            } else {
+                const allAccs = accounts.listAccounts(uctx);
+                const errDesc =
+                    `❌ *Semua Akun Antigravity Telah Mencapai Limit*
+
+` +
+                    `Semua ${allAccs.length} akun yang terdaftar telah mencapai batas kuota pemakaian.
+
+` +
+                    `• Tambah akun cadangan: \`/addaccount\`
+` +
+                    `• Cek daftar akun: \`/listaccount\``;
+                if (msg) await safeEdit(ctx, msg.message_id, errDesc, { parse_mode: 'Markdown' });
+                else await safeReply(ctx, errDesc, { parse_mode: 'Markdown' });
+                return;
+            }
+        }
+
+        if (!res.ok) {
+            const err = (res.error || res.stderr || 'unknown').slice(0, 1500);
+            const engineLabel = activeSelection.type === 'custom' ? 'provider API' : 'agy';
+            if (res.cancelled) {
+                if (msg)
+                    await safeEdit(ctx, msg.message_id, '🛑 *Proses dibatalkan oleh pengguna.*', {
+                        parse_mode: 'Markdown'
+                    });
+                return;
+            }
+            if (msg)
+                await safeEdit(
+                    ctx,
+                    msg.message_id,
+                    `⚠️ Kendala pada ${engineLabel}:
+\`\`\`
+${esc(err)}
+\`\`\``,
+                    { parse_mode: 'Markdown' }
+                );
+            else
+                await safeReply(
+                    ctx,
+                    `⚠️ Kendala pada ${engineLabel}:
+${esc(err)}`
+                );
+            return;
+        }
+
+        full = res.text || full || '(kosong)';
+        s.history.push({
+            role: 'user',
+            content:
+                userText.slice(0, 4000) +
+                (opts.fileHint
+                    ? `
+[${opts.fileHint}]`
+                    : '')
+        });
+        s.history.push({ role: 'assistant', content: full.slice(0, 8000) });
+        if (res.conversationId) s.conversationId = res.conversationId;
+        persist();
+
+        const endsWithApprovalQuestion =
+            /\b(apakah kamu setuju|apakah anda setuju|konfirmasi untuk melanjutkan|apakah ingin saya terapkan|lanjutkan eksekusi\?)\b/i.test(
+                full.trim().slice(-200)
+            );
+        const actionButtons = [];
+        if (endsWithApprovalQuestion) {
+            actionButtons.push([
+                {
+                    ...Markup.button.callback('✅ Setujui & Lanjutkan', 'act:accept'),
+                    style: 'success'
+                },
+                { ...Markup.button.callback('❌ Batal', 'act:reject'), style: 'danger' }
+            ]);
+        }
+        actionButtons.push([
+            { ...Markup.button.callback('📁 Workspace', 'act:files'), style: 'primary' },
+            { ...Markup.button.callback('🔄 Sesi Baru', 'act:new'), style: 'danger' }
+        ]);
+        const finalKeyboard = Markup.inlineKeyboard(actionButtons);
+
+        const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
+        const toolSummary = toolCalls.length
+            ? ` • 🔧 ${toolCalls.slice(0, 3).join(', ')}${toolCalls.length > 3 ? ` (+${toolCalls.length - 3})` : ''}`
+            : '';
+        const wm = CHAT_WATERMARK
+            ? `
+${esc(CHAT_WATERMARK)}`
+            : '';
+        const providerLabel =
+            activeSelection.type === 'custom' ? ` • ${activeSelection.providerName}` : '';
+        const footer = `
+
+_⏱ ${elapsed}s • \`${esc(model)}\`${providerLabel}${toolSummary}_${wm}`;
+
+        const chunks = chunkText(full, 3700);
+
+        if (msg && chunks.length === 1) {
+            await safeEdit(ctx, msg.message_id, esc(chunks[0]) + footer, {
+                parse_mode: 'Markdown',
+                replaceable: false,
+                ...finalKeyboard
+            });
+        } else {
+            if (msg) {
+                try {
+                    await ctx.telegram.deleteMessage(ctx.chat.id, msg.message_id);
+                } catch {}
+            }
+            for (let i = 0; i < chunks.length; i++) {
+                const isLast = i === chunks.length - 1;
+                if (isLast) {
+                    await safeReply(ctx, esc(chunks[i]) + footer, {
+                        parse_mode: 'Markdown',
+                        replace: false,
+                        replaceable: false,
+                        ...finalKeyboard
+                    });
+                } else {
+                    await safeReply(ctx, esc(chunks[i]), { replace: false, replaceable: false });
+                }
+            }
+        }
+
+        const doneTime = new Date().toLocaleTimeString('id-ID', { hour12: false });
+        console.log(
+            `\x1b[90m[${doneTime}]\x1b[0m \x1b[32m[DONE]\x1b[0m   User: \x1b[1m${chatId}\x1b[0m | Duration: \x1b[32m${elapsed}s\x1b[0m | Tools: \x1b[33m${toolCalls.length}\x1b[0m`
+        );
+
+        try {
+            const newFiles = findNewFiles(dir, startMs);
+            const uploadedBase = opts.uploadedFile ? path.basename(opts.uploadedFile) : null;
+            const toSend = newFiles.filter(
+                (f) => f.path !== opts.uploadedFile && f.name !== uploadedBase
+            );
+            const mentionsFile =
+                /file|berkas|disimpan|saved|workspace|\.pdf|\.png|\.jpg|\.zip|\.txt|\.docx|\.xlsx|\.mp4|\.json|\.js|\.ts|\.py/i.test(
+                    full
+                );
+            const shouldSend = toSend.length > 0 && (mentionsFile || toSend.length <= 2);
+            if (shouldSend) {
+                for (const f of toSend.slice(0, 3)) {
+                    if (f.size > 45 * 1024 * 1024) continue;
+                    try {
+                        await ctx.replyWithDocument(
+                            { source: f.path, filename: f.name },
+                            { caption: `📄 ${f.name} (${humanSize(f.size)})` }
+                        );
+                    } catch {}
+                }
+            }
+        } catch {}
+    } catch (e) {
+        isDone = true;
+        clearInterval(progressInterval);
+        activeProcesses.delete(chatId);
+        busy.delete(chatId);
+        const err = String(e.stack || e).slice(0, 1500);
+        if (msg)
+            try {
+                await safeEdit(
+                    ctx,
+                    msg.message_id,
+                    `💥 Terjadi kendala:
+\`\`\`
+${esc(err)}
+\`\`\``,
+                    { parse_mode: 'Markdown' }
+                );
+            } catch {}
+        else await safeReply(ctx, `💥 Terjadi kendala: ${esc(err)}`);
+    }
+}
+
+async function handleFileMessage(ctx) {
+    try {
+        const chatId = String(ctx.chat.id);
+        if (chatSteps.get(chatId) === 'awaiting_broadcast') {
+            chatSteps.delete(chatId);
+            const photo = ctx.message.photo ? ctx.message.photo.slice(-1)[0] : null;
+            const caption = (ctx.message.caption || '').trim();
+            if (photo) {
+                return executeBroadcast(ctx, caption, { photoId: photo.file_id });
+            }
+        }
+
+        const m = await safeReply(ctx, '⏳ Menyimpan berkas…');
+        const saved = await saveFileFromCtx(ctx);
+        if (!saved) return safeEdit(ctx, m.message_id, '⚠️ Gagal menyimpan berkas.');
+        const caption = (ctx.message.caption || '').trim();
+        const dir = wsDir(ctx.chat.id);
+        const s = getSession(ctx.chat.id);
+        s.history.push({
+            role: 'user',
+            content: `[file: ${saved.fileName} (${humanSize(saved.size)}) -> ${saved.dest}${caption ? ` | caption: ${caption}` : ''}]`
+        });
+        persist();
+
+        await safeEdit(
+            ctx,
+            m.message_id,
+            `✅ Disimpan: \`${esc(saved.fileName)}\` (${humanSize(saved.size)})
+` +
+                `Lokasi: \`${esc(saved.dest)}\`
+` +
+                (caption
+                    ? `Catatan: ${esc(caption)}
+`
+                    : '') +
+                `Aksi: /cat ${saved.fileName} | /get ${saved.fileName}`,
+            { parse_mode: 'Markdown' }
+        );
+
+        if (caption) {
+            const hint = `Berkas baru diunggah: ${saved.fileName} (${humanSize(saved.size)}) di ${saved.dest}. Instruksi: "${caption}". Analisis/proses berkas sesuai kebutuhan (workspace: ${dir}).`;
+            setTimeout(
+                () => handleAgyRequest(ctx, caption, { fileHint: hint, uploadedFile: saved.dest }),
+                400
+            );
+        }
+    } catch (e) {
+        await safeReply(ctx, `⚠️ Gagal memproses berkas: ${esc(String(e).slice(0, 800))}`);
+    }
+}
+
+bot.on(
+    ['document', 'photo', 'video', 'animation', 'audio', 'voice', 'video_note', 'sticker'],
+    handleFileMessage
+);
+
+bot.on('text', async (ctx, next) => {
+    const chatId = String(ctx.chat.id);
+    const uctx = getContext(ctx);
+    const textRaw = ctx.message.text || '';
+    const trimmed = textRaw.trim();
+    const providerStep = chatSteps.get(chatId);
+
+    if (providerStep && providerStep.startsWith('provider_')) {
+        if (!isOwner(ctx)) {
+            chatSteps.delete(chatId);
+            providerDrafts.delete(chatId);
+            return safeReply(ctx, '⛔ Hanya owner yang dapat mengatur provider.');
+        }
+
+        if (trimmed.startsWith('/')) {
+            chatSteps.delete(chatId);
+            providerDrafts.delete(chatId);
+            if (trimmed.toLowerCase().startsWith('/cancel')) {
+                return safeReply(ctx, '🛑 Penambahan provider dibatalkan.');
+            }
+        } else {
+            const draft = providerDrafts.get(chatId) || {};
+
+            if (providerStep === 'provider_name') {
+                draft.name = trimmed.slice(0, 60);
+                providerDrafts.set(chatId, draft);
+                chatSteps.set(chatId, 'provider_base_url');
+                return safeReply(
+                    ctx,
+                    '🌐 Kirim Base URL API. Contoh: <code>https://maikaverse.cv/v1</code>',
+                    { parse_mode: 'HTML' }
+                );
+            }
+
+            if (providerStep === 'provider_base_url') {
+                try {
+                    const parsed = new URL(trimmed);
+                    if (
+                        parsed.protocol !== 'https:' &&
+                        !(
+                            parsed.protocol === 'http:' &&
+                            ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname)
+                        )
+                    ) {
+                        throw new Error('Gunakan HTTPS. HTTP hanya diizinkan untuk localhost.');
+                    }
+                    draft.baseURL = trimmed.replace(/\/+$/, '');
+                    providerDrafts.set(chatId, draft);
+                    chatSteps.set(chatId, 'provider_api_key');
+                    return safeReply(
+                        ctx,
+                        '🔑 Kirim API Key provider. Pesan API Key akan dihapus dari chat setelah diterima.'
+                    );
+                } catch (error) {
+                    return safeReply(ctx, `⚠️ Base URL tidak valid: ${esc(error.message)}`);
+                }
+            }
+
+            if (providerStep === 'provider_api_key') {
+                draft.apiKey = trimmed;
+                try {
+                    await ctx.deleteMessage();
+                } catch {}
+
+                try {
+                    const created = providers.createProvider({
+                        name: draft.name,
+                        baseURL: draft.baseURL,
+                        apiKey: draft.apiKey,
+                        models: []
+                    });
+                    draft.providerId = created.id;
+                    draft.apiKey = null;
+                    providerDrafts.set(chatId, draft);
+                    const result = await providers.fetchModels(created.id);
+                    chatSteps.set(chatId, 'provider_model');
+
+                    if (result.ok) {
+                        const shown = result.models.slice(0, MODELS_PAGE_SIZE);
+                        const list = shown
+                            .map((model) => `• <code>${escHtml(model)}</code>`)
+                            .join('\n');
+                        const more =
+                            result.models.length > MODELS_PAGE_SIZE
+                                ? `
+
+… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
+                                : '';
+                        const text = `✅ Provider <b>${escHtml(created.name)}</b> tersimpan.
+ID: <code>${escHtml(created.id)}</code>
+
+<b>Model Ditemukan (${result.models.length})</b>
+${list}${more}
+
+Kirim satu Model ID yang ingin dijadikan model global aktif.`;
+                        return safeReply(ctx, text, { parse_mode: 'HTML' });
+                    }
+
+                    return safeReply(
+                        ctx,
+                        `⚠️ Provider tersimpan, tetapi daftar model otomatis gagal diambil.
+${esc(result.error)}
+
+Kirim Model ID secara manual untuk mengaktifkannya.`,
+                        { parse_mode: 'HTML' }
+                    );
+                } catch (error) {
+                    chatSteps.delete(chatId);
+                    providerDrafts.delete(chatId);
+                    return safeReply(ctx, `⚠️ Gagal menyimpan provider: ${esc(error.message)}`);
+                }
+            }
+
+            if (providerStep === 'provider_model') {
+                const modelId = trimmed;
+                try {
+                    const selected = providers.setActiveCustom(draft.providerId, modelId);
+                    chatSteps.delete(chatId);
+                    providerDrafts.delete(chatId);
+                    return safeReply(
+                        ctx,
+                        `🎉 <b>Provider berhasil diaktifkan!</b>
+Provider: <b>${escHtml(selected.providerName)}</b>
+Model global: <code>${escHtml(selected.model)}</code>
+
+Semua pengguna akan memakai model ini saat bot dalam mode Public.`,
+                        { parse_mode: 'HTML' }
+                    );
+                } catch (error) {
+                    return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+                }
+            }
+        }
+    }
+
+    if (chatSteps.get(chatId) === 'awaiting_broadcast') {
+        chatSteps.delete(chatId);
+        if (trimmed.startsWith('/cancel') || trimmed.toLowerCase() === 'batal') {
+            return safeReply(ctx, '🛑 *Broadcast dibatalkan.*', { parse_mode: 'Markdown' });
+        }
+        return executeBroadcast(ctx, textRaw);
+    }
+
+    if (chatSteps.get(chatId) === 'awaiting_persona') {
+        if (trimmed.startsWith('/')) {
+            chatSteps.delete(chatId);
+        } else {
+            chatSteps.delete(chatId);
+            const s = getSession(chatId);
+            s.persona = trimmed;
+            persist();
+            return safeReply(
+                ctx,
+                `✅ *Karakter Persona Berhasil Disimpan!*
+
+` +
+                    `_Prompt:_ "${esc(trimmed)}"
+
+` +
+                    `Mulai sekarang AI akan berbicara dengan gaya tersebut. Coba sapa AI! ✨`,
+                { parse_mode: 'Markdown' }
+            );
+        }
+    }
+
+    if (chatSteps.get(chatId) === 'awaiting_skill_repo') {
+        if (trimmed.startsWith('/')) {
+            chatSteps.delete(chatId);
+        } else {
+            chatSteps.delete(chatId);
+            const waitMsg = await safeReply(
+                ctx,
+                `⏳ Mengunduh dan memasang skill dari \`${esc(trimmed)}\`…`,
+                { parse_mode: 'Markdown' }
+            );
+            const res = await agy.addSkillFromGit(uctx, trimmed);
+            if (!res.ok) {
+                return safeEdit(
+                    ctx,
+                    waitMsg.message_id,
+                    `⚠️ Gagal menambahkan skill:
+\`${esc(res.error)}\``,
+                    { parse_mode: 'Markdown' }
+                );
+            }
+            const list = res.installed
+                .map((s) => `• \`${esc(s.name)}\` — ${esc(s.title || s.name)}`)
+                .join('\n');
+            return safeEdit(
+                ctx,
+                waitMsg.message_id,
+                `✅ *Skill Berhasil Ditambahkan!*
+
+` +
+                    `Sumber: \`${esc(res.url)}\`
+` +
+                    `Skill terpasang:
+${list}
+
+` +
+                    `Gunakan \`/skill <nama>\` untuk membaca instruksi, atau \`/skills\` untuk melihat semua skill. ✨`,
+                { parse_mode: 'Markdown' }
+            );
+        }
+    }
+
+    if (chatSteps.get(chatId) === 'awaiting_github_token') {
+        try {
+            await ctx.deleteMessage();
+        } catch {}
+        if (trimmed.startsWith('/')) {
+            chatSteps.delete(chatId);
+        } else {
+            chatSteps.delete(chatId);
+            const wait = await safeReply(ctx, '⏳ Menghubungkan akun GitHub…');
+            const res = await agy.loginGithub(uctx, trimmed);
+            if (!res.ok) {
+                return safeEdit(
+                    ctx,
+                    wait.message_id,
+                    `⚠️ Gagal menghubungkan akun GitHub:
+\`${esc(res.error)}\``,
+                    { parse_mode: 'Markdown' }
+                );
+            }
+            return safeEdit(
+                ctx,
+                wait.message_id,
+                `🐙 *Akun GitHub Berhasil Terhubung!*
+
+` +
+                    `• Username: \`@${esc(res.user?.login || 'ok')}\`
+` +
+                    `• Nama: \`${esc(res.user?.name || '-')}\`
+
+` +
+                    `Agent Antigravity sekarang memiliki akses ke GitHub kamu! ✨`,
+                { parse_mode: 'Markdown' }
+            );
+        }
+    }
+
+    if (chatSteps.get(chatId) === 'awaiting_vercel_token') {
+        try {
+            await ctx.deleteMessage();
+        } catch {}
+        if (trimmed.startsWith('/')) {
+            chatSteps.delete(chatId);
+        } else {
+            chatSteps.delete(chatId);
+            const wait = await safeReply(ctx, '⏳ Menghubungkan akun Vercel…');
+            const res = await agy.loginVercel(uctx, trimmed);
+            if (!res.ok) {
+                return safeEdit(
+                    ctx,
+                    wait.message_id,
+                    `⚠️ Gagal menghubungkan akun Vercel:
+\`${esc(res.error)}\``,
+                    { parse_mode: 'Markdown' }
+                );
+            }
+            return safeEdit(
+                ctx,
+                wait.message_id,
+                `▲ *Akun Vercel Berhasil Terhubung!*
+
+` +
+                    `• Akun: \`${esc(res.username)}\`
+
+` +
+                    `Agent Antigravity sekarang dapat mendeploy proyek ke Vercel! 🚀`,
+                { parse_mode: 'Markdown' }
+            );
+        }
+    }
+
+    const pending = pendingLogins.get(chatId);
+    if (pending) {
+        let code = null;
+        const urlMatch = trimmed.match(/https?:\/\/antigravity\.google\/oauth-callback[^\s]*/i);
+        if (urlMatch) {
+            try {
+                const u = new URL(urlMatch[0]);
+                code = u.searchParams.get('code');
+            } catch {}
+            if (!code) {
+                const m2 = urlMatch[0].match(/[?&]code=([^&]+)/);
+                if (m2) code = decodeURIComponent(m2[1]);
+            }
+        }
+        if (!code) {
+            const bare = trimmed.match(/4\/[0-9A-Za-z_\-]{20,}/);
+            if (bare) code = bare[0];
+        }
+        if (code) {
+            try {
+                clearTimeout(pending._codeTimer);
+                await safeReply(
+                    ctx,
+                    `📥 Kode otorisasi diterima (\`${esc(code.slice(0, 16))}…\`), meneruskan ke agy…`,
+                    { parse_mode: 'Markdown' }
+                );
+                pending.sendCode(code);
+                const res = await pending.waitResult(65_000);
+                pendingLogins.delete(String(ctx.chat.id));
+                const q = await agy
+                    .getQuota(uctx)
+                    .catch(() => ({ ok: false, error: 'Gagal cek kuota' }));
+                if (q.ok) {
+                    const saveRes = accounts.saveCurrentTokenAsAccount(uctx);
+                    const email = saveRes.account?.email || 'Akun Google';
+                    await safeReply(
+                        ctx,
+                        `✅ *Login Google Antigravity Berhasil!*
+• Akun: \`${esc(email)}\`
+\`\`\`
+${esc(String(q.j?.response || 'OK')).slice(0, 1500)}
+\`\`\``,
+                        { parse_mode: 'Markdown' }
+                    );
+                } else {
+                    await safeReply(
+                        ctx,
+                        `Proses PTY selesai (exit ${res.code}).
+\`\`\`
+${esc(res.out).slice(0, 2000)}
+\`\`\`
+Kuota: ${esc(String(q.error || res.out).slice(0, 800))}`,
+                        { parse_mode: 'Markdown' }
+                    );
+                }
+            } catch (e) {
+                pendingLogins.delete(String(ctx.chat.id));
+                await safeReply(ctx, `⚠️ Gagal memproses kode: ${esc(String(e).slice(0, 800))}`);
+            }
+            return;
+        }
+        if (trimmed.startsWith('/')) {
+        } else {
+            await safeReply(
+                ctx,
+                '⏳ Menunggu kode login. Tempel kode `4/0AX...` atau kirim /cancel untuk batal.'
+            );
+            return;
+        }
+    }
+
+    if (!trimmed.startsWith('/')) {
+        handleAgyRequest(ctx, trimmed).catch((err) =>
+            console.error('[handleAgyRequest error]', err)
+        );
+        return;
+    }
+    return next();
+});
+
+bot.catch((err, ctx) => {
+    console.error('[bot error]', err);
+    try {
+        safeReply(ctx, `💥 ${String(err).slice(0, 800)}`);
+    } catch {}
+});
+
+let isBotRunning = false;
+
+const ANSI = {
+    reset: '\x1b[0m',
+    bold: '\x1b[1m',
+    dim: '\x1b[2m',
+    cyan: '\x1b[36m',
+    magenta: '\x1b[35m',
+    green: '\x1b[32m',
+    yellow: '\x1b[33m',
+    gray: '\x1b[90m'
+};
+
+function printBanner(me, ver) {
+    const ascii = String.raw`
+   ___   ______ __  __ _    __ _____  __
+  /   | / ____/ \ \/ /| |  / // ____// /
+ / /| |/ / __    \  / | | / // __/  / /
+/ ___ / /_/ /    / /  | |/ // /___ / /___
+/_/  |_\____/   /_/   |___//_____//_____/  `;
+
+    const modeStr = getIsPublic()
+        ? `${ANSI.green}Public${ANSI.reset}`
+        : `${ANSI.yellow}Private${ANSI.reset}`;
+    console.log(ANSI.cyan + ANSI.bold + ascii + ANSI.reset);
+    console.log(ANSI.magenta + ANSI.bold + '       AGYVEL — Telegram Antigravity Bot' + ANSI.reset);
+    console.log(ANSI.gray + '────────────────────────────────────────────────────' + ANSI.reset);
+    console.log(
+        ANSI.gray +
+            ' • ' +
+            ANSI.cyan +
+            'Bot Name   ' +
+            ANSI.reset +
+            ': ' +
+            ANSI.bold +
+            `${BOT_NAME} (@${me.username})` +
+            ANSI.reset
+    );
+    console.log(
+        ANSI.gray +
+            ' • ' +
+            ANSI.cyan +
+            'Agy CLI    ' +
+            ANSI.reset +
+            ': ' +
+            ANSI.green +
+            `v${ver.version || 'unknown'}` +
+            ANSI.reset
+    );
+    console.log(
+        ANSI.gray +
+            ' • ' +
+            ANSI.cyan +
+            'Model      ' +
+            ANSI.reset +
+            ': ' +
+            ANSI.yellow +
+            DEFAULT_MODEL +
+            ANSI.reset
+    );
+    console.log(
+        ANSI.gray +
+            ' • ' +
+            ANSI.cyan +
+            'Access     ' +
+            ANSI.reset +
+            ': ' +
+            modeStr +
+            ANSI.gray +
+            (getIsPublic() ? ' (Semua orang)' : ` (${ALLOWED.length} Whitelist)`) +
+            ANSI.reset
+    );
+    console.log(
+        ANSI.gray +
+            ' • ' +
+            ANSI.cyan +
+            'Watermark  ' +
+            ANSI.reset +
+            ': ' +
+            (CHAT_WATERMARK
+                ? ANSI.dim + CHAT_WATERMARK + ANSI.reset
+                : ANSI.gray + '(Nonaktif)' + ANSI.reset)
+    );
+    console.log(
+        ANSI.gray +
+            ' • ' +
+            ANSI.cyan +
+            'Status     ' +
+            ANSI.reset +
+            ': ' +
+            ANSI.green +
+            ANSI.bold +
+            'Online & Ready!' +
+            ANSI.reset
+    );
+    console.log(ANSI.gray + '────────────────────────────────────────────────────' + ANSI.reset);
+}
+
+async function main() {
+    try {
+        try {
+            const setup = require('./setup.js');
+            await setup.ensureAgyInstalled();
+        } catch (e) {
+            console.warn('[agy-telegram-bot] Peringatan saat cek agy CLI:', e.message);
+        }
+
+        const me = await bot.telegram.getMe();
+        const ver = await agy.agyVersion().catch(() => ({ version: 'unknown' }));
+        printBanner(me, ver);
+
+        bot.launch({ dropPendingUpdates: true });
+        isBotRunning = true;
+    } catch (err) {
+        console.error('[agy-telegram-bot] Gagal memulai bot:', err);
+        process.exit(1);
+    }
+}
+
+process.once('SIGINT', () => {
+    if (isBotRunning) {
+        try {
+            bot.stop('SIGINT');
+        } catch {}
+    }
+    process.exit(0);
+});
+process.once('SIGTERM', () => {
+    if (isBotRunning) {
+        try {
+            bot.stop('SIGTERM');
+        } catch {}
+    }
+    process.exit(0);
+});
+
+main();
