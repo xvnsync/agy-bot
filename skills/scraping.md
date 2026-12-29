@@ -46,36 +46,28 @@ Kalau user minta sniff APK (misal fitur search/detail/pack dari aplikasi):
 
 ## Standar code (wajib)
 
-- JavaScript di Node.js, **CommonJS** saja: `require()` dan `module.exports`. Bukan ESM.
+- JavaScript di Node.js, **CommonJS** saja: `require()`. Bukan ESM. **Tanpa `module.exports`** — file scraper adalah script CLI yang langsung dijalankan, bukan modul.
 - Indentasi tepat **4 space**, tanpa tab. Pakai `'use strict';` di atas file.
 - Node built-ins di-require eksplisit, jangan dipakai sebagai global. Contoh: `const crypto = require("crypto");`, `const fs = require("fs");`, `const path = require("path");`.
 - Setiap file scraper diawali block header persis format ini — satu-satunya komentar yang boleh ada:
 
 ```
 /*
-Judul: <Nama Scraper>
-Base URL: <url situs>
-Author: XvnSynC - t.me/luyatiem
-Deskripsi: <deskripsi singkat>
-Channel Telegram: https://t.me/aboutvin7x
-Channel WhatsApp: https://whatsapp.com/channel/0029VbEGQYwFMqrOXqPPdz3W
-*/
+ * Judul : <Nama Scraper>
+ * Base URL : <url situs>
+ * Author : XvnSynC - t.me/luyatiem
+ * Deskripsi : <deskripsi lengkap: fungsi, input yang didukung, data yang diambil>
+ * Channel Telegram : https://t.me/aboutvin7x
+ * Channel WhatsApp : https://whatsapp.com/channel/0029VbEGQYwFMqrOXqPPdz3W
+ */
 ```
 
 - Selain header itu, code bersih tanpa komentar sama sekali: tidak ada `//`, tidak ada `/* ... */` lain, tidak ada JSDoc.
-- Export satu object berisi named functions:
-
-```javascript
-module.exports = {
-    scrapeExample,
-    anotherFunction
-};
-```
-
-- Dilarang `module.exports = scrapeExample` dan dilarang `exports.scrapeExample = ...`.
-- Fungsi utama harus reusable. Kalau user minta menu CLI interaktif (readline), buat alurnya: input hanya yang dibutuhkan, scan dulu sampai tahu totalnya, tampilkan halaman pertama, tanya halaman berikutnya hanya kalau memang masih ada. Jangan tampilkan menu offset/limit di depan sebelum total diketahui. Menu CLI hanya kalau diminta atau memang pola scraper-nya begitu — fungsi export tetap harus bisa dipakai tanpa menu.
-- **CLI/console log keren (wajib untuk scraper yang dijalankan langsung)**: pakai pola UI ANSI persis gaya ini — constant `CREATOR`, `SOURCE`/`BASE_URL`, timeout constant; object `UI` (dim/white/gray/blue/green/yellow/red/cyan/purple/bold pakai escape `\x1b[..m`), `TAG_COLORS` (INIT cyan, INPUT blue, FETCH yellow, PARSE purple, RESULT green, ERROR red), `writeLog(category, message, symbol)` format ` │ TAG    ✓ pesan`, `showHeader(title)` box `┌─...─┐ │ JUDUL │ └─...─┘` lebar 62, dan untuk scraper bermenu `showDivider(label)` + `SCRAPER_MENU` object (`{ '1': 'Path File', '2': 'URL Image' }`) ditampilkan 2 kolom `[1] Nama`. Alur main: `showHeader` → log INIT ✓ → prompt `[ ? ] Label :` (readline) → log INPUT target → log FETCH/PARSE selama proses (fungsi inti menerima callback `onProgress(tag, msg, sym)`) → log RESULT `Selesai dalam <ms> ms` → `[ RESPONSE API ]` + `JSON.stringify({ creator: CREATOR, status: true, source: SOURCE, result }, null, 4)`. Error: log ERROR ✗ + RESPONSE API `status: false` + `message`, `process.exitCode = 1`. Fungsi export tetap reusable tanpa CLI (CLI hanya jalan saat file dieksekusi langsung / di blok main).
-- Setiap result ada `const creator = "XvnSynC - t.me/luyatiem";` — satu constant per file, jangan didefinisikan ulang per fungsi.
+- **Tanpa `module.exports` / `exports.x`** sama sekali.
+- **Main pakai async IIFE persis `(async () => { ... })();`** — jangan `async function main()`, jangan `main().catch(...)`.
+- Fungsi utama harus reusable. Kalau user minta menu CLI interaktif (readline), buat alurnya: input hanya yang dibutuhkan, scan dulu sampai tahu totalnya, tampilkan halaman pertama, tanya halaman berikutnya hanya kalau memang masih ada. Jangan tampilkan menu offset/limit di depan sebelum total diketahui. Scraper bermenu pakai pola menu di contoh Scanly di bawah; tanpa menu pakai pola All Media Downloader.
+- **CLI/console log keren (wajib untuk scraper yang dijalankan langsung)**: pakai pola UI ANSI persis gaya ini — constant `CREATOR`, `SOURCE`/`BASE_URL`, timeout constant; object `UI` (dim/white/gray/blue/green/yellow/red/cyan/purple/bold pakai escape `\x1b[..m`), `TAG_COLORS` (INIT cyan, INPUT blue, FETCH yellow, PARSE purple, RESULT green, ERROR red), `writeLog(category, message, symbol)` format ` │ TAG    ✓ pesan`, `showHeader(title)` box `┌─...─┐ │ JUDUL │ └─...─┘` lebar 62, dan untuk scraper bermenu `showDivider(label)` + `SCRAPER_MENU` object (`{ '1': 'Path File', '2': 'URL Image' }`) ditampilkan 2 kolom `[1] Nama`. Alur main: `showHeader` → log INIT ✓ → prompt `[ ? ] Label :` (readline) → log INPUT target → log FETCH/PARSE selama proses (fungsi inti menerima callback `onProgress(tag, msg, sym)`) → log RESULT `Selesai dalam <ms> ms` → `[ RESPONSE API ]` + `JSON.stringify({ creator: CREATOR, status: true, source: SOURCE, result }, null, 4)`. Error: log ERROR ✗ + RESPONSE API `status: false` + `message`, `process.exitCode = 1`. 
+- Setiap result ada `const CREATOR = 'XvnSynC - t.me/luyatiem';` — satu constant per file, jangan didefinisikan ulang per fungsi.
 - Pakai async/await, validasi input, error handling, dependency seperlunya.
 - Validasi dan sanitasi semua input eksternal (URL, query, cursor pagination, options) sebelum dipakai. URL rusak, tipe salah, nilai di luar rentang → kembalikan `status: false` dengan pesan jelas, bukan throw tidak tertangkap.
 - Tidak ada TODO, pseudocode, data palsu, fungsi setengah jadi, atau secret hardcoded. API key sah dibaca dari `process.env` dan dicek keberadaannya sebelum dipakai. Jangan minta user menempel secret di chat.
@@ -83,51 +75,186 @@ module.exports = {
 - Normalisasi string dari luar sebelum dikembalikan: trim whitespace, `null`/`undefined` jadi default aman.
 - URL relatif diselesaikan pakai `new URL(href, baseUrl)`, bukan gabung string manual.
 - Options pakai satu object dengan default masuk akal (`{ limit = 10, concurrency = 2 } = {}`), bukan daftar parameter positional panjang.
-- Nama fungsi verb-first dan spesifik (`scrapeArticleList`, `fetchProductDetail`, `parsePrice`), bukan `scrape1` / `doIt`. Helper internal boleh lebih singkat; fungsi export harus jelas dari permukaan modulnya.
+- Nama fungsi verb-first dan spesifik (`scrapeArticleList`, `fetchProductDetail`, `parsePrice`), bukan `scrape1` / `doIt`. Helper internal boleh lebih singkat; 
 
-Contoh struktur dasar (sesuaikan nama dan field dengan target asli, jangan jadikan template universal):
+Contoh struktur hasil akhir WAJIB persis pola ini (tanpa menu — pola All Media Downloader; sesuaikan constant, helper, fungsi inti, dan prompt dengan target asli):
 
 ```javascript
+/*
+ * Judul : All Media Downloader Scraper
+ * Base URL : https://rizzuy.web.id/tools/alldownloader
+ * Author : XvnSynC - t.me/luyatiem
+ * Deskripsi : <deskripsi lengkap>
+ * Channel Telegram : https://t.me/aboutvin7x
+ * Channel WhatsApp : https://whatsapp.com/channel/0029VbEGQYwFMqrOXqPPdz3W
+ */
+
 'use strict';
 
-const creator = "XvnSynC - t.me/luyatiem";
+const readline = require('readline');
 
-async function scrapeExample(targetUrl) {
-    try {
-        const url = new URL(targetUrl);
-        const response = await fetch(url, {
-            signal: AbortSignal.timeout(15000)
-        });
+const CREATOR = 'XvnSynC - t.me/luyatiem';
+const BASE_URL = 'https://rizzuy.web.id';
+const SOURCE = `${BASE_URL}/tools/alldownloader`;
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const FETCH_TIMEOUT_MS = 60000;
 
-        if (!response.ok) {
-            throw new Error(`Request failed with HTTP ${response.status}`);
-        }
-
-        const data = await response.json();
-
-        return {
-            creator,
-            status: true,
-            result: data
-        };
-    } catch (error) {
-        return {
-            creator,
-            status: false,
-            message: error.message
-        };
-    }
-}
-
-function anotherFunction(value) {
-    return String(value).trim();
-}
-
-module.exports = {
-    scrapeExample,
-    anotherFunction
+const UI = {
+    dim: s => `\x1b[90m${s}\x1b[0m`,
+    white: s => `\x1b[97m${s}\x1b[0m`,
+    gray: s => `\x1b[37m${s}\x1b[0m`,
+    blue: s => `\x1b[94m${s}\x1b[0m`,
+    green: s => `\x1b[92m${s}\x1b[0m`,
+    yellow: s => `\x1b[93m${s}\x1b[0m`,
+    red: s => `\x1b[91m${s}\x1b[0m`,
+    cyan: s => `\x1b[96m${s}\x1b[0m`,
+    purple: s => `\x1b[95m${s}\x1b[0m`,
+    bold: s => `\x1b[1m${s}\x1b[0m`
 };
+
+const TAG_COLORS = {
+    INIT: UI.cyan,
+    INPUT: UI.blue,
+    FETCH: UI.yellow,
+    PARSE: UI.purple,
+    RESULT: UI.green,
+    ERROR: UI.red
+};
+
+function writeLog(category, message, symbol = '◎') {
+    const paint = TAG_COLORS[category] || UI.white;
+    const tag = category.padEnd(7, ' ');
+    const icon = symbol === '✓'
+        ? UI.green(symbol)
+        : symbol === '✗'
+            ? UI.red(symbol)
+            : UI.yellow(symbol);
+
+    console.log(` ${UI.dim('│')} ${paint(tag)} ${icon} ${UI.gray(message)}`);
+}
+
+function showHeader(title, width = 62) {
+    const border = '─'.repeat(width - 2);
+    const spaces = Math.max(0, width - title.length - 2);
+    const left = Math.floor(spaces / 2);
+    const right = spaces - left;
+
+    console.log('');
+    console.log(UI.dim(`┌${border}┐`));
+    console.log(
+        UI.dim('│') +
+        ' '.repeat(left) +
+        UI.bold(UI.white(title)) +
+        ' '.repeat(right) +
+        UI.dim('│')
+    );
+    console.log(UI.dim(`└${border}┘`));
+    console.log('');
+}
+
+async function fetchExample(input, onProgress = () => {}) {
+    onProgress('FETCH', 'Mengambil data...', '◎');
+    const response = await fetch(SOURCE, {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+        throw new Error(`Request failed with HTTP ${response.status}`);
+    }
+    return response.json();
+}
+
+(async () => {
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout
+    });
+
+    const askInput = label => new Promise(resolve => {
+        rl.question(
+            `${UI.cyan('[ ? ]')} ${UI.white(label)} ${UI.dim(':')} `,
+            ans => resolve(ans.trim())
+        );
+    });
+
+    const startedAt = Date.now();
+
+    try {
+        showHeader('ALL MEDIA DOWNLOADER');
+        writeLog('INIT', 'All Media Downloader initialized', '✓');
+        console.log('');
+
+        const target = await askInput('Masukan URL media');
+
+        console.log('');
+        writeLog('INPUT', `Target: ${target || '-'}`, '◎');
+        console.log('');
+
+        const result = await fetchExample(target, (tag, msg, sym) => writeLog(tag, msg, sym));
+        const elapsed = Date.now() - startedAt;
+
+        writeLog('PARSE', '<ringkasan hasil>', '✓');
+        console.log('');
+        writeLog('RESULT', `Selesai dalam ${elapsed} ms`, '✓');
+        console.log('');
+
+        console.log(UI.dim('[ ') + UI.white('RESPONSE API') + UI.dim(' ]'));
+        console.log(JSON.stringify({
+            creator: CREATOR,
+            status: true,
+            source: SOURCE,
+            result
+        }, null, 4));
+        console.log('');
+    } catch (error) {
+        console.log('');
+        writeLog('ERROR', error.message || 'Terjadi kesalahan', '✗');
+        console.log('');
+
+        console.log(UI.dim('[ ') + UI.white('RESPONSE API') + UI.dim(' ]'));
+        console.log(JSON.stringify({
+            creator: CREATOR,
+            status: false,
+            source: SOURCE,
+            message: error.message || 'Terjadi kesalahan'
+        }, null, 4));
+        console.log('');
+
+        process.exitCode = 1;
+    } finally {
+        rl.close();
+    }
+})();
 ```
+
+Kalau scraper-nya bermenu, pakai pola Scanly: tambah `SCRAPER_MENU` object dan `showDivider` setelah constant, tampilkan menu 2 kolom, prompt `Select Menu (1-N, Enter: 1)`:
+
+```javascript
+const SCRAPER_MENU = {
+    '1': 'Path File',
+    '2': 'URL Image'
+};
+
+function showDivider(label = '', width = 44) {
+    if (!label) {
+        console.log(UI.dim('─'.repeat(width)));
+        return;
+    }
+
+    const text = `[ ${label} ]`;
+    const total = Math.max(4, width - text.length);
+    const left = Math.floor(total / 2);
+    const right = total - left;
+
+    console.log(
+        UI.dim('─'.repeat(left) + '[ ') +
+        UI.white(label) +
+        UI.dim(' ]' + '─'.repeat(right))
+    );
+}
+```
+
+Di dalam `(async () => { ... })();` setelah log INIT: `showDivider('SCRAPER MENU')`, render `Object.entries(SCRAPER_MENU)` 2 kolom format `[1] Path File` (colWidth 22), `askInput('Select Menu (1-2, Enter: 1)')`, validasi pilihan, lalu prompt input sesuai menu, log INPUT `Menu: [1] Path File` dan `Target: ...`, lanjut FETCH/PARSE/RESULT/RESPONSE API persis pola di atas. Tetap tanpa `module.exports`, tetap async IIFE.
 
 ## Format result (wajib)
 
@@ -299,7 +426,7 @@ Aturan lain:
 
 ## Self-check sebelum kirim
 
-- Semua fungsi export ada di satu object `module.exports`, tidak ada `exports.x = ...` nyasar?
+- Tanpa `module.exports`, main pakai `(async () => { ... })();`?
 - Header block format Melvin ada di atas file, dan tidak ada komentar `//` lain di code?
 - Indentasi 4 space, CommonJS, built-ins di-require eksplisit?
 - Result ada `creator: "XvnSynC - t.me/luyatiem"`, `status` boolean, field selengkap mungkin, angka pasti, default limit 10 support lebih?
