@@ -786,7 +786,12 @@ ${
             timeZone: 'Asia/Jakarta'
         })} WIB
 [ATURAN KEAMANAN & ISOLASI KETAT — WAJIB DIPATUHI]
-${workspaceRules}` + personaPart
+${workspaceRules}
+[SKILL SCRAPING DEFAULT — WAJIB UNTUK TUGAS SCRAPE/SNIFF]
+Kalau user minta scrape/scraping/sniff website atau APK, atau cuma kirim URL + deskripsi/contoh input: ikuti skill muse-scraping-engineer yang sudah terpasang default di ${path.join(uctx.skillsDir, 'muse-scraping-engineer', 'SKILL.md')} (baca file itu + references/examples di foldernya sebelum mulai). Investigasi dulu situsnya, jangan nebak endpoint/selector.
+Format hasil akhir WAJIB: JavaScript CommonJS, indentasi 4 space, code bersih tanpa komentar // (kecuali block header Judul/Base URL/Author XvnSynC - t.me/luyatiem/Deskripsi/Channel Telegram https://t.me/aboutvin7x/Channel WhatsApp https://whatsapp.com/channel/0029VbEGQYwFMqrOXqPPdz3W), export object named functions, Node built-ins di-require eksplisit, result JSON { creator: "XvnSynC - t.me/luyatiem", status, result } selengkap mungkin, default limit 10 tapi support lebih, support input URL gambar + path file lokal kalau relevan.
+WAJIB tes sendiri di server ini pakai contoh input user (node --check + jalankan beneran); kalau perlu dependency seperti playwright/cheerio, install sendiri (npm/pip). Error: perbaiki + retest maksimal 2x; tetap error: bilang apa adanya, jangan kirim code seolah work. Work: kirim penjelasan singkat + result JSON ASLI hasil tes kamu + code (pendek: code block; panjang >3500 karakter: simpan file .js di workspace, bot otomatis mengirimnya, sebutkan nama file). JANGAN upload ke GitHub kecuali diminta.
+` + personaPart
     );
 }
 const bot = new Telegraf(TOKEN, {
@@ -3830,6 +3835,12 @@ ${esc(err)}`
             ? `${toolCalls.slice(0, 3).join(', ')}${toolCalls.length > 3 ? ` (+${toolCalls.length - 3})` : ''}`
             : '';
         const aiMeta = { elapsed, model, tools: toolSummary };
+        const largeCodeBlocks = [];
+        full = full.replace(/```(js|javascript)\n([\s\S]*?)```/g, (match, lang, code) => {
+            if (code.length <= 3500) return match;
+            largeCodeBlocks.push(code);
+            return '📄 Code-nya kepanjangan buat chat, dikirim sebagai file .js di bawah ini.';
+        });
         const chunks = chunkText(full, 3700);
         if (msg && chunks.length === 1) {
             await safeEdit(ctx, msg.message_id, esc(chunks[0]), {
@@ -3863,6 +3874,22 @@ ${esc(err)}`
                 }
             }
         }
+        const sentCodeFiles = new Set();
+        for (let index = 0; index < largeCodeBlocks.length; index += 1) {
+            try {
+                const fileName =
+                    largeCodeBlocks.length > 1
+                        ? `scraper-${index + 1}.js`
+                        : 'scraper.js';
+                const filePath = path.join(dir, fileName);
+                fs.writeFileSync(filePath, largeCodeBlocks[index]);
+                sentCodeFiles.add(filePath);
+                await ctx.replyWithDocument(
+                    { source: filePath, filename: fileName },
+                    { caption: `📄 ${fileName} (${humanSize(largeCodeBlocks[index].length)})` }
+                );
+            } catch {}
+        }
         const doneTime = new Date().toLocaleTimeString('id-ID', {
             hour12: false
         });
@@ -3873,7 +3900,10 @@ ${esc(err)}`
             const newFiles = findNewFiles(dir, startMs);
             const uploadedBase = opts.uploadedFile ? path.basename(opts.uploadedFile) : null;
             const toSend = newFiles.filter(
-                (f) => f.path !== opts.uploadedFile && f.name !== uploadedBase
+                (f) =>
+                    f.path !== opts.uploadedFile &&
+                    f.name !== uploadedBase &&
+                    !sentCodeFiles.has(f.path)
             );
             const mentionsFile =
                 /file|berkas|disimpan|saved|workspace|\.pdf|\.png|\.jpg|\.zip|\.txt|\.docx|\.xlsx|\.mp4|\.json|\.js|\.ts|\.py/i.test(
