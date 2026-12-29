@@ -2665,7 +2665,7 @@ async function executeBroadcast(ctx, messageOrText, opts = {}) {
     );
 }
 bot.command('owner', sendOwnerPanel);
-bot.command('backup', async (ctx) => {
+async function sendBackup(ctx) {
     if (!isOwner(ctx)) return safeReply(ctx, '⛔ Perintah ini khusus untuk Owner.');
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -2740,8 +2740,8 @@ bot.command('backup', async (ctx) => {
             buttons: [[{ text: '👑 Panel Owner', callbackData: 'act:owner', style: 'primary' }]]
         })
     );
-});
-
+}
+bot.command('backup', sendBackup);
 bot.command('broadcast', async (ctx) => {
     if (!isOwner(ctx)) return safeReply(ctx, '⛔ Perintah ini khusus untuk Owner.');
     const text = ctx.message.text.replace(/^\/broadcast(@\w+)?\s*/i, '').trim();
@@ -4502,6 +4502,13 @@ Kuota: ${esc(String(q.error || res.out).slice(0, 800))}`,
         }
     }
     if (!trimmed.startsWith('/')) {
+        const lowerText = trimmed.toLowerCase();
+        const wantsBackup =
+            /\b(backup|back up|bekap)\b/.test(lowerText) &&
+            /(script|bot|file|zip|kirim|buat|bikin|tolong|coba|dulu|sekarang)/.test(lowerText);
+        if (wantsBackup && isOwner(ctx)) {
+            return sendBackup(ctx);
+        }
         handleAgyRequest(ctx, trimmed).catch((err) =>
             logger.error('[handleAgyRequest error]', err)
         );
