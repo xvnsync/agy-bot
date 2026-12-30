@@ -349,13 +349,15 @@ async function replyRichPanel(ctx, panel, extra = {}) {
 }
 async function editRichPanel(ctx, msgId, panel, extra = {}) {
     try {
+        const panelOptions = richOptions(extra);
+        delete panelOptions.reply_parameters;
         const edited = await ctx.telegram.editMessageText(
             ctx.chat.id,
             msgId,
             undefined,
             undefined,
             {
-                ...richOptions(extra),
+                ...panelOptions,
                 rich_message: panel.build()
             }
         );
@@ -666,7 +668,12 @@ async function safeReply(ctx, text, extra = {}) {
     }
     try {
         for (let index = 0; index < chunks.length; index += 1) {
-            const chunkOptions = index === chunks.length - 1 ? options : {};
+            const chunkOptions = index === chunks.length - 1 ? { ...options } : {};
+            if (index === 0 && options.reply_parameters) {
+                chunkOptions.reply_parameters = options.reply_parameters;
+            } else if (index > 0) {
+                delete chunkOptions.reply_parameters;
+            }
             const chunkExtra = index === chunks.length - 1 ? extra : {};
             const richPayload = buildRichFromText(
                 chunks[index],
@@ -688,6 +695,13 @@ async function safeReply(ctx, text, extra = {}) {
                     : {};
             delete fallbackExtra.replace;
             delete fallbackExtra.replaceable;
+            delete fallbackExtra.aiMeta;
+            delete fallbackExtra.noFooter;
+            if (index === 0 && extra.reply_parameters) {
+                fallbackExtra.reply_parameters = extra.reply_parameters;
+            } else if (index > 0) {
+                delete fallbackExtra.reply_parameters;
+            }
             try {
                 lastMessage = await ctx.reply(fallbackChunks[index], fallbackExtra);
             } catch (replyError) {
@@ -704,6 +718,7 @@ async function safeReply(ctx, text, extra = {}) {
 async function safeEdit(ctx, msgId, text, extra = {}) {
     const content = String(text ?? '');
     const options = richOptions(extra);
+    delete options.reply_parameters;
     const richPayload = buildRichFromText(content, extra.parse_mode, extra).build();
     delete options.reply_markup;
     try {
@@ -3528,10 +3543,20 @@ async function saveFileFromCtx(ctx) {
 }
 async function handleAgyRequest(ctx, userText, opts = {}) {
     const chatId = String(ctx.chat.id);
+    const replyToMessageId = opts.replyToMessageId || ctx.message?.message_id || null;
+    const replyExtra = replyToMessageId
+        ? {
+            reply_parameters: {
+                message_id: replyToMessageId,
+                allow_sending_without_reply: true
+            }
+        }
+        : {};
     if (busy.has(chatId)) {
         await safeReply(
             ctx,
-            '⏳ Masih memproses permintaan sebelumnya. Gunakan /cancel jika ingin membatalkan.'
+            '⏳ Masih memproses permintaan sebelumnya. Gunakan /cancel jika ingin membatalkan.',
+            { ...replyExtra }
         );
         return;
     }
@@ -3578,6 +3603,7 @@ Assistant:`;
     try {
         msg = await safeReply(ctx, '💭 Sedang memikir.', {
             ...cancelKeyboard,
+            ...replyExtra,
             replaceable: false
         });
     } catch {}
@@ -3696,7 +3722,8 @@ ${userText}`.trim()
         if (res.cancelled) {
             if (msg)
                 await safeEdit(ctx, msg.message_id, '🛑 *Proses dibatalkan oleh pengguna.*', {
-                    parse_mode: 'Markdown'
+                    parse_mode: 'Markdown',
+                    ...replyExtra
                 });
             return;
         }
@@ -3708,14 +3735,16 @@ ${userText}`.trim()
                     `🔐 Belum login Antigravity. Jalankan /login terlebih dahulu.
 \`${esc(res.error).slice(0, 800)}\``,
                     {
-                        parse_mode: 'Markdown'
+                        parse_mode: 'Markdown',
+                        ...replyExtra
                     }
                 );
             else
                 await safeReply(
                     ctx,
                     `🔐 Belum login. Jalankan /login terlebih dahulu.
-${esc(res.error).slice(0, 800)}`
+${esc(res.error).slice(0, 800)}`,
+                    { ...replyExtra }
                 );
             return;
         }
@@ -3738,19 +3767,22 @@ ${esc(res.error).slice(0, 800)}`
                     try {
                         await safeEdit(ctx, msg.message_id, switchText, {
                             parse_mode: 'Markdown',
-                            replaceable: false
+                            replaceable: false,
+                            ...replyExtra
                         });
                     } catch {}
                 } else {
                     try {
                         await safeReply(ctx, switchText, {
-                            parse_mode: 'Markdown'
+                            parse_mode: 'Markdown',
+                            ...replyExtra
                         });
                     } catch {}
                 }
                 await new Promise((r) => setTimeout(r, 1200));
                 return handleAgyRequest(ctx, userText, {
                     ...opts,
+                    replyToMessageId,
                     retriedWithNextAccount: true
                 });
             } else {
@@ -3763,11 +3795,13 @@ Semua ${allAccs.length} akun yang terdaftar telah mencapai batas kuota pemakaian
 • Cek daftar akun: \`/listaccount\``;
                 if (msg)
                     await safeEdit(ctx, msg.message_id, errDesc, {
-                        parse_mode: 'Markdown'
+                        parse_mode: 'Markdown',
+                        ...replyExtra
                     });
                 else
                     await safeReply(ctx, errDesc, {
-                        parse_mode: 'Markdown'
+                        parse_mode: 'Markdown',
+                        ...replyExtra
                     });
                 return;
             }
@@ -3778,7 +3812,8 @@ Semua ${allAccs.length} akun yang terdaftar telah mencapai batas kuota pemakaian
             if (res.cancelled) {
                 if (msg)
                     await safeEdit(ctx, msg.message_id, '🛑 *Proses dibatalkan oleh pengguna.*', {
-                        parse_mode: 'Markdown'
+                        parse_mode: 'Markdown',
+                        ...replyExtra
                     });
                 return;
             }
@@ -3791,14 +3826,16 @@ Semua ${allAccs.length} akun yang terdaftar telah mencapai batas kuota pemakaian
 ${esc(err)}
 \`\`\``,
                     {
-                        parse_mode: 'Markdown'
+                        parse_mode: 'Markdown',
+                        ...replyExtra
                     }
                 );
             else
                 await safeReply(
                     ctx,
                     `⚠️ Kendala pada ${engineLabel}:
-${esc(err)}`
+${esc(err)}`,
+                    { ...replyExtra }
                 );
             return;
         }
@@ -3863,6 +3900,7 @@ ${esc(err)}`
                 parse_mode: 'Markdown',
                 replaceable: false,
                 aiMeta,
+                ...replyExtra,
                 ...finalKeyboard
             });
         } else {
@@ -3879,13 +3917,15 @@ ${esc(err)}`
                         replace: false,
                         replaceable: false,
                         aiMeta,
+                        ...(i === 0 ? replyExtra : {}),
                         ...finalKeyboard
                     });
                 } else {
                     await safeReply(ctx, esc(chunks[i]), {
                         replace: false,
                         replaceable: false,
-                        noFooter: true
+                        noFooter: true,
+                        ...(i === 0 ? replyExtra : {})
                     });
                 }
             }
@@ -3902,7 +3942,10 @@ ${esc(err)}`
                 sentCodeFiles.add(filePath);
                 await ctx.replyWithDocument(
                     { source: filePath, filename: fileName },
-                    { caption: `📄 ${fileName} (${humanSize(largeCodeBlocks[index].length)})` }
+                    {
+                        caption: `📄 ${fileName} (${humanSize(largeCodeBlocks[index].length)})`,
+                        ...replyExtra
+                    }
                 );
             } catch {}
         }
@@ -3936,7 +3979,8 @@ ${esc(err)}`
                                 filename: f.name
                             },
                             {
-                                caption: `📄 ${f.name} (${humanSize(f.size)})`
+                                caption: `📄 ${f.name} (${humanSize(f.size)})`,
+                                ...replyExtra
                             }
                         );
                     } catch {}
@@ -3959,11 +4003,12 @@ ${esc(err)}`
 ${esc(err)}
 \`\`\``,
                     {
-                        parse_mode: 'Markdown'
+                        parse_mode: 'Markdown',
+                        ...replyExtra
                     }
                 );
             } catch {}
-        else await safeReply(ctx, `💥 Terjadi kendala: ${esc(err)}`);
+        else await safeReply(ctx, `💥 Terjadi kendala: ${esc(err)}`, { ...replyExtra });
     }
 }
 async function handleFileMessage(ctx) {
