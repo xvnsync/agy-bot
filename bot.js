@@ -167,6 +167,21 @@ function chunkText(s, n = 3800) {
     for (let i = 0; i < s.length; i += n) out.push(s.slice(i, i + n));
     return out.length ? out : [''];
 }
+function chunkRichText(s, n = 30000) {
+    const text = String(s ?? '');
+    if (text.length <= n) return [text];
+    const out = [];
+    let rest = text;
+    while (rest.length > n) {
+        let cut = rest.lastIndexOf('\n\n', n);
+        if (cut < n * 0.5) cut = rest.lastIndexOf('\n', n);
+        if (cut < n * 0.5) cut = n;
+        out.push(rest.slice(0, cut).trimEnd());
+        rest = rest.slice(cut).trimStart();
+    }
+    if (rest) out.push(rest);
+    return out.length ? out : [''];
+}
 const MODELS_PAGE_SIZE = 20;
 function paginateList(list, page, pageSize = MODELS_PAGE_SIZE) {
     const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
@@ -487,7 +502,15 @@ function buildRichFromText(text, parseMode, extra = {}) {
                 index += 1;
             }
             index += 1;
-            builder.pre(codeLines.join('\n'), language);
+            const codeText = codeLines.join('\n');
+            if (extra.aiMeta && codeText.length > 1500 && typeof builder.details === 'function') {
+                builder.details(
+                    `📄 ${language || 'code'} (${codeText.length} karakter) — ketuk untuk buka`,
+                    `<pre>${escHtml(codeText)}</pre>`
+                );
+            } else {
+                builder.pre(codeText, language);
+            }
             firstBlock = false;
             continue;
         }
@@ -503,7 +526,7 @@ function buildRichFromText(text, parseMode, extra = {}) {
             .match(/^(?:\*\*([^*]+)\*\*|\*([^*]+)\*|<b>([\s\S]+)<\/b>)$/i);
         if (headingMatch) {
             builder.heading(
-                Math.min(3, headingMatch[1].length + 1),
+                Math.max(2, Math.min(4, headingMatch[1].length + 1)),
                 inlineRich(headingMatch[2], parseMode)
             );
             index += 1;
@@ -553,7 +576,7 @@ function buildRichFromText(text, parseMode, extra = {}) {
                 const separator = plain.match(/^(.{1,80}?)\s+[—–-]\s+(.+)$/);
                 return separator ? [separator[1], separator[2]] : null;
             });
-            if (items.length >= 2 && splitItems.every(Boolean)) {
+            if (!extra.aiMeta && items.length >= 2 && splitItems.every(Boolean)) {
                 builder.table(
                     [
                         ['Item', 'Keterangan'],
@@ -576,16 +599,22 @@ function buildRichFromText(text, parseMode, extra = {}) {
         }
         if (isNumbered(line)) {
             const rows = [];
+            const items = [];
             while (index < lines.length && isNumbered(lines[index])) {
                 const match = lines[index].match(/^\s*(\d+)[.)]\s+(.+)$/);
                 rows.push([match[1], inlineRich(match[2], parseMode)]);
+                items.push(inlineRich(match[2], parseMode));
                 index += 1;
             }
-            builder.table([['No', 'Item'], ...rows], {
-                bordered: true,
-                striped: true,
-                hasHeader: true
-            });
+            if (extra.aiMeta) {
+                builder.ol(...items);
+            } else {
+                builder.table([['No', 'Item'], ...rows], {
+                    bordered: true,
+                    striped: true,
+                    hasHeader: true
+                });
+            }
             firstBlock = false;
             continue;
         }
@@ -612,14 +641,16 @@ function buildRichFromText(text, parseMode, extra = {}) {
                 ]);
                 index += 1;
             }
-            if (rows.length >= 2) {
+            if (rows.length >= (extra.aiMeta ? 3 : 2)) {
                 builder.table([['Information', 'Detail'], ...rows], {
                     bordered: true,
                     striped: true,
                     hasHeader: true
                 });
             } else {
-                builder.paragraph(`<b>${rows[0][0]}:</b> ${rows[0][1]}`);
+                for (const row of rows) {
+                    builder.paragraph(`<b>${row[0]}:</b> ${row[1]}`);
+                }
             }
             firstBlock = false;
             continue;
@@ -659,7 +690,7 @@ function buildRichFromText(text, parseMode, extra = {}) {
 }
 async function safeReply(ctx, text, extra = {}) {
     const content = String(text ?? '');
-    const chunks = chunkText(content, 30000);
+    const chunks = chunkRichText(content, 30000);
     const options = richOptions(extra);
     let lastMessage = null;
     delete options.reply_markup;
@@ -802,6 +833,8 @@ ${
         })} WIB
 [ATURAN KEAMANAN & ISOLASI KETAT — WAJIB DIPATUHI]
 ${workspaceRules}
+[FORMAT JAWABAN — RICH MESSAGE TELEGRAM]
+Jawabanmu dirender sebagai satu Rich Message Telegram. Format yang rapi: mulai dengan heading singkat (## Judul) kalau jawabannya panjang, paragraf pendek, bullet list (- item) untuk daftar, numbered list (1. item) untuk langkah/opsi, **bold** untuk penekanan dan label penting, tabel markdown HANYA untuk data tabular beneran, code block selalu pakai penanda bahasa (js/json/dll). Hindari dinding teks panjang tanpa struktur, hindari tabel No|Item untuk prosa, dan jangan ulangi pertanyaan user. Jawaban pendek cukup 1-3 kalimat tanpa heading.
 [SKILL SCRAPING DEFAULT — WAJIB UNTUK TUGAS SCRAPE/SNIFF]
 Kalau user minta scrape/scraping/sniff website atau APK, atau cuma kirim URL + deskripsi/contoh input: ikuti format hasil akhir scraper di ${path.join(uctx.workspaceDir, 'scraper-format.md')} (baca file .md itu sampai habis sebelum mulai, itu format akhir code scraper, bukan skill scraping). Investigasi dulu situsnya, jangan nebak endpoint/selector.
 Format hasil akhir WAJIB: JavaScript CommonJS, indentasi 4 space, code bersih tanpa komentar // (kecuali block header Judul/Base URL/Author XvnSynC - t.me/luyatiem/Deskripsi/Channel Telegram https://t.me/aboutvin7x/Channel WhatsApp https://whatsapp.com/channel/0029VbEGQYwFMqrOXqPPdz3W), export object named functions, Node built-ins di-require eksplisit, result JSON { creator: "XvnSynC - t.me/luyatiem", status, result } selengkap mungkin, default limit 10 tapi support lebih, support input URL gambar + path file lokal kalau relevan.
@@ -3894,7 +3927,7 @@ ${esc(err)}`,
             largeCodeBlocks.push(code);
             return '📄 Code-nya kepanjangan buat chat, dikirim sebagai file .js di bawah ini.';
         });
-        const chunks = chunkText(full, 3700);
+        const chunks = chunkRichText(full, 30000);
         if (msg && chunks.length === 1) {
             await safeEdit(ctx, msg.message_id, esc(chunks[0]), {
                 parse_mode: 'Markdown',
