@@ -407,8 +407,20 @@ Kalau work, kirim dalam satu pesan:
 ❉ Note : Error? fix sendiri
 **/
 ```
-2. **Result JSON ASLI** dari hasil tes kamu — realtime, lengkap, bukan contoh karangan dan bukan ringkasan dengan URL dipotong.
-3. Code-nya: pendek (≤ ±3500 karakter) kirim dalam rich code block; panjang simpan sebagai file `.js` di workspace (bot otomatis mengirim file workspace baru ke Telegram) dan sebutkan nama file-nya.
+2. **Result JSON ASLI** dari hasil tes kamu — realtime, lengkap, bukan contoh karangan dan bukan ringkasan dengan URL dipotong. Kalau result JSON-nya pendek (≤ ±3500 karakter) tampilkan di chat sebagai rich code block. Kalau kepanjangan (> ±3500 karakter) JANGAN ditampilkan di chat — masukkan result JSON full-nya ke paling bawah file `.js` scraper-nya sebagai block comment, biar user tahu contoh result aslinya:
+
+```
+/*
+
+Result JSON (contoh input: <input yang dites>):
+
+<result JSON full hasil tes>
+
+*/
+```
+
+Di chat cukup bilang result full ada di paling bawah file. Block comment result ini pengecualian kedua selain header — tetap tanpa komentar `//`.
+3. Code-nya: pendek (≤ ±3500 karakter) kirim dalam rich code block; panjang simpan sebagai file `.js` di workspace (bot otomatis mengirim file workspace baru ke Telegram) dan sebutkan nama file-nya. Jangan tampilkan path absolut file system di chat, cukup nama file-nya.
 
 Aturan lain:
 
