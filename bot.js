@@ -132,17 +132,26 @@ const activeProcesses = new Map();
 const chatSteps = new Map();
 const providerDrafts = new Map();
 const busy = new Set();
+function userIdOf(ctxOrId) {
+    return typeof ctxOrId === 'object' && ctxOrId !== null
+        ? String(ctxOrId.from?.id || ctxOrId.chat?.id || '')
+        : String(ctxOrId || '');
+}
 function isOwner(ctxOrId) {
-    const uid =
-        typeof ctxOrId === 'object' && ctxOrId !== null
-            ? String(ctxOrId.from?.id || ctxOrId.chat?.id || '')
-            : String(ctxOrId || '');
+    const uid = userIdOf(ctxOrId);
     if (!uid) return false;
     return uid === OWNER_ID;
 }
+function isPrivileged(ctxOrId) {
+    const uid = userIdOf(ctxOrId);
+    if (!uid) return false;
+    return uid === OWNER_ID || ALLOWED.includes(uid);
+}
+function canPrompt(ctxOrId) {
+    return isPrivileged(ctxOrId) || getIsPublic();
+}
 function isAllowed(ctx) {
-    if (getIsPublic()) return true;
-    return isOwner(ctx);
+    return canPrompt(ctx);
 }
 function deny(ctx) {
     const uid = esc(ctx.from?.id || ctx.chat?.id || 'unknown');
@@ -150,9 +159,27 @@ function deny(ctx) {
         ctx,
         richPanel({
             title: '⛔ Akses Dibatasi',
-            intro: 'Bot ini sedang dalam mode <b>Private</b>. Hanya owner bot yang dapat menggunakannya.',
-            rows: [['User ID Kamu', `<code>${uid}</code>`]],
+            intro: 'Bot ini sedang dalam mode <b>Private</b>. Hanya owner dan pengguna yang diizinkan yang dapat menggunakannya.',
+            rows: [
+                ['Mode Akses', '🔴 <b>Private</b>'],
+                ['User ID Kamu', `<code>${uid}</code>`]
+            ],
             body: 'Hubungi pemilik bot jika ingin meminta akses izin.'
+        })
+    );
+}
+function denyPromptOnly(ctx) {
+    const uid = esc(ctx.from?.id || ctx.chat?.id || 'unknown');
+    return replyRichPanel(
+        ctx,
+        richPanel({
+            title: '💬 Mode Prompt Saja',
+            intro: 'Bot sedang dalam mode <b>Public</b>. Kamu hanya bisa nge-prompt atau bertanya langsung ke AI, tanpa command dan tanpa tombol menu.',
+            rows: [
+                ['Mode Akses', '🟢 <b>Public</b> (prompt saja)'],
+                ['User ID Kamu', `<code>${uid}</code>`]
+            ],
+            body: 'Kirim pertanyaanmu langsung sebagai pesan teks, AI akan menjawabnya.'
         })
     );
 }
@@ -268,6 +295,7 @@ function richOptions(extra = {}) {
     delete options.replaceable;
     delete options.aiMeta;
     delete options.noFooter;
+    delete options.noMenuButton;
     return options;
 }
 const lastPanelMessage = new Map();
@@ -347,7 +375,8 @@ function richPanel({ title, intro, rows, items, body, pre, buttons, footerText }
             })
         );
     }
-    const footer = footerText === undefined ? CHAT_WATERMARK : footerText;
+    const footer =
+        footerText === undefined ? CHAT_WATERMARK || 'XvnSynC - t.me/luyatiem' : footerText;
     if (footer) builder.footer(escHtml(footer));
     return builder;
 }
@@ -387,31 +416,127 @@ async function editRichPanel(ctx, msgId, panel, extra = {}) {
     }
 }
 function noticePanel(title, body, buttons) {
-    return richPanel({ title: escHtml(title), body: body ? escHtml(body) : undefined, buttons });
+    const waiting = /^[⏳💭]/.test(String(title ?? ''));
+    const finalButtons =
+        buttons ??
+        (waiting
+            ? undefined
+            : [[{ text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }]]);
+    return richPanel({
+        title: escHtml(title),
+        body: body ? escHtml(body) : undefined,
+        buttons: finalButtons
+    });
+}
+function appendPanelFooter(builder) {
+    builder.footer(escHtml(CHAT_WATERMARK || 'XvnSynC - t.me/luyatiem'));
+    return builder;
+}
+function toRichButtons(row) {
+    return row.map((button) => ({
+        text: button.text,
+        callbackData: button.callbackData || button.callback_data,
+        url: button.url,
+        style: button.style
+    }));
+}
+function cancelRow(callbackData = 'cancel_step') {
+    return [{ text: '✖ Batal', callbackData, style: 'danger' }];
+}
+function parseModelIds(text) {
+    const tokens = String(text ?? '')
+        .split(/[\n,;]+/)
+        .flatMap((part) =>
+            part
+                .replace(/^\s*(?:[-•*]\s*)?\d+[.)]\s*/, '')
+                .trim()
+                .split(/\s+/)
+        )
+        .map((token) => token.replace(/^[`'\"([{]+|[`'\")\]},]+$/g, '').trim())
+        .filter(Boolean)
+        .filter((token) => !/^\d+[.)]?$/.test(token));
+    const unique = [...new Set(tokens)];
+    if (unique.length > 3) {
+        return unique.filter((token) => /[-_\/.:]/.test(token) || /\d/.test(token));
+    }
+    return unique;
 }
 
 function callbackButton(text, callbackData) {
     return { text, callback_data: callbackData };
 }
 function providerFormatLabel(apiFormat) {
-    return apiFormat === 'anthropic' ? 'Anthropic' : 'OpenAI-compatible (/v1)';
+    return apiFormat === 'anthropic' ? 'Anthropic' : 'OpenAI Compatible';
+}
+function providerStepRows(step, draft = {}) {
+    const rows = [['Langkah', `<code>${step}/5</code>`]];
+    if (draft.apiFormat) rows.push(['Format API', providerFormatLabel(draft.apiFormat)]);
+    if (draft.name) rows.push(['Nama Provider', `<b>${escHtml(draft.name)}</b>`]);
+    if (draft.baseURL) rows.push(['Base URL', `<code>${escHtml(draft.baseURL)}</code>`]);
+    if (draft.providerId) rows.push(['API Key', '✅ Tersimpan (tersembunyi)']);
+    return rows;
+}
+function providerStepPanel({ step, title, intro, draft, items, body, pre, buttons, deferCancel }) {
+    return richPanel({
+        title,
+        intro,
+        rows: providerStepRows(step, draft),
+        items,
+        body,
+        pre,
+        buttons: deferCancel ? buttons || [] : [...(buttons || []), cancelRow('provider:cancel_add')],
+        footerText: deferCancel ? '' : undefined
+    });
+}
+function saveBulkModels(providerId, modelIds) {
+    const item = providers.listProviders().find((entry) => entry.id === providerId);
+    if (!item) throw new Error('Provider tidak ditemukan.');
+    const merged = [...new Set([...item.models, ...modelIds])];
+    const saved = providers.updateModels(providerId, merged);
+    return { item, saved, added: modelIds.filter((id) => !item.models.includes(id)).length };
+}
+function bulkModelsPanel(providerId) {
+    const item = providers.listProviders().find((entry) => entry.id === providerId);
+    return richPanel({
+        title: '➕ Tambah Model (Bulk)',
+        intro: 'Kirim daftar Model ID sekaligus — satu baris satu model, boleh pakai penomoran, koma, atau spasi.',
+        rows: [
+            ['Provider', `<b>${escHtml(item?.name || providerId)}</b>`],
+            ['Format API', providerFormatLabel(item?.apiFormat)],
+            ['Model Tersimpan', `<code>${item?.models.length || 0} model</code>`]
+        ],
+        body: 'Contoh format yang diterima:',
+        pre: `1. model-pertama
+2. model-kedua
+3. model-ketiga`,
+        buttons: [cancelRow('cancel_step')]
+    });
+}
+async function startBulkModels(ctx, providerId) {
+    const item = providers.listProviders().find((entry) => entry.id === providerId);
+    if (!item) return safeReply(ctx, '⚠️ Provider tidak ditemukan.');
+    providerDrafts.set(String(ctx.chat.id), { providerId });
+    chatSteps.set(String(ctx.chat.id), 'awaiting_provider_models');
+    return replyRichPanel(ctx, bulkModelsPanel(providerId));
 }
 async function startProviderAdd(ctx) {
     providerDrafts.set(String(ctx.chat.id), {});
     chatSteps.set(String(ctx.chat.id), 'provider_format');
     return replyRichPanel(
         ctx,
-        richPanel({
+        providerStepPanel({
+            step: 1,
             title: '➕ Add AI Provider',
             intro: 'Pilih format API provider-nya dulu.',
-            rows: [
-                ['OpenAI-compatible', 'Base URL biasanya berakhiran <code>/v1</code>'],
-                ['Anthropic', 'Base URL format Anthropic, contoh <code>/api/ai/anthropic</code>']
+            draft: {},
+            items: [
+                '<b>OpenAI Compatible</b> — Base URL biasanya berakhiran <code>/v1</code>, contoh <code>https://api.example.com/v1</code>',
+                '<b>Anthropic</b> — Base URL format Anthropic, contoh <code>https://api.example.com/anthropic</code>'
             ],
             buttons: [
                 [
                     {
-                        text: '🔌 OpenAI-compatible (/v1)',
+                        text: '🔌 OpenAI Compatible',
                         callbackData: 'provider:format:openai',
                         style: 'primary'
                     }
@@ -422,8 +547,7 @@ async function startProviderAdd(ctx) {
                         callbackData: 'provider:format:anthropic',
                         style: 'success'
                     }
-                ],
-                [{ text: '✖ Batal', callbackData: 'provider:cancel_add', style: 'danger' }]
+                ]
             ]
         })
     );
@@ -433,16 +557,17 @@ async function continueProviderAdd(ctx, apiFormat) {
     draft.apiFormat = apiFormat === 'anthropic' ? 'anthropic' : 'openai';
     providerDrafts.set(String(ctx.chat.id), draft);
     chatSteps.set(String(ctx.chat.id), 'provider_name');
-    const text = `<b>➕ Add AI Provider</b>
-Format: <b>${providerFormatLabel(draft.apiFormat)}</b>
-
-Kirim nama provider.
-Contoh: <code>${draft.apiFormat === 'anthropic' ? 'Zakkistore Anthropic' : 'Maika Gateway'}</code>
-
-/cancel untuk membatalkan.`;
-    return safeReply(ctx, text, {
-        parse_mode: 'HTML'
-    });
+    return replyRichPanel(
+        ctx,
+        providerStepPanel({
+            step: 2,
+            title: '➕ Add AI Provider',
+            intro: 'Kirim <b>nama provider</b> yang ingin kamu pakai.',
+            draft,
+            body: 'Nama ini hanya label tampilan di daftar provider, bebas kamu tentukan. Contoh:',
+            pre: 'Provider Saya'
+        })
+    );
 }
 
 function urlButton(text, url) {
@@ -516,17 +641,52 @@ function buildRichFromText(text, parseMode, extra = {}) {
     const builder = new RichHTML();
     const lines = String(text ?? '').split('\n');
     const nonEmptyLines = lines.filter((line) => line.trim());
+    const waitingText = /^\s*[⏳💭]/.test(String(text ?? ''));
+    const panelFooter = CHAT_WATERMARK || 'XvnSynC - t.me/luyatiem';
+    const addMenuButton = () => {
+        if (extra.aiMeta || extra.noFooter || extra.noMenuButton || extra.reply_markup) return;
+        if (waitingText) return;
+        builder.buttonRow([
+            { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }
+        ]);
+    };
     if (
         !extra.aiMeta &&
         nonEmptyLines.length === 1 &&
         stripInlineMarkup(nonEmptyLines[0]).length <= 140 &&
         !/^\s*```/.test(nonEmptyLines[0])
     ) {
-        builder.heading(2, inlineRich(nonEmptyLines[0].trim(), parseMode));
+        const plain = stripInlineMarkup(nonEmptyLines[0]);
+        const statusTitle = /^[✅🎉]/.test(plain)
+            ? '✅ Berhasil'
+            : /^[⚠️❌⛔💥]/.test(plain)
+              ? '⚠️ Perhatian'
+              : /^[🛑]/.test(plain)
+                ? '🛑 Dibatalkan'
+                : /^[🗑]/.test(plain)
+                  ? '🗑 Dihapus'
+                  : /^[⏳💭⌛]/.test(plain)
+                    ? '⏳ Mohon Tunggu'
+                    : /^[ℹ️]/.test(plain)
+                      ? 'ℹ️ Informasi'
+                      : 'ℹ️ Informasi';
+        builder.heading(2, statusTitle);
         builder.divider();
+        builder.paragraph(inlineRich(nonEmptyLines[0].trim(), parseMode));
         appendRichButtons(builder, extra);
-        if (CHAT_WATERMARK && extra.noFooter !== true) builder.footer(escHtml(CHAT_WATERMARK));
+        addMenuButton();
+        if (extra.noFooter !== true) builder.footer(escHtml(panelFooter));
         return builder;
+    }
+    if (!extra.aiMeta && nonEmptyLines.length) {
+        const firstPlain = nonEmptyLines[0].trim();
+        const hasHeading =
+            /^\s*#{1,6}\s+/.test(firstPlain) ||
+            /^(?:[^\w\s]{1,4}\s*)?(?:\*\*([^*]+)\*\*|\*([^*]+)\*|<b>([\s\S]+)<\/b>)$/i.test(firstPlain);
+        if (!hasHeading) {
+            builder.heading(2, waitingText ? '⏳ Mohon Tunggu' : 'ℹ️ Informasi');
+            builder.divider();
+        }
     }
     let index = 0;
     let firstBlock = true;
@@ -574,12 +734,13 @@ function buildRichFromText(text, parseMode, extra = {}) {
         const headingMatch = line.match(/^\s*(#{1,6})\s+(.+)$/);
         const boldOnlyMatch = line
             .trim()
-            .match(/^(?:\*\*([^*]+)\*\*|\*([^*]+)\*|<b>([\s\S]+)<\/b>)$/i);
+            .match(/^([^\w\s]{1,4}\s*)?(?:\*\*([^*]+)\*\*|\*([^*]+)\*|<b>([\s\S]+)<\/b>)$/i);
         if (headingMatch) {
             builder.heading(
                 Math.max(2, Math.min(4, headingMatch[1].length + 1)),
                 inlineRich(headingMatch[2], parseMode)
             );
+            if (!extra.aiMeta && firstBlock) builder.divider();
             index += 1;
             firstBlock = false;
             continue;
@@ -587,8 +748,12 @@ function buildRichFromText(text, parseMode, extra = {}) {
         if (boldOnlyMatch && (firstBlock || stripInlineMarkup(line).length <= 80)) {
             builder.heading(
                 2,
-                inlineRich(boldOnlyMatch[1] || boldOnlyMatch[2] || boldOnlyMatch[3], parseMode)
+                inlineRich(
+                    `${boldOnlyMatch[1] || ''}${boldOnlyMatch[2] || boldOnlyMatch[3] || boldOnlyMatch[4]}`,
+                    parseMode
+                )
             );
+            if (!extra.aiMeta && firstBlock) builder.divider();
             index += 1;
             firstBlock = false;
             continue;
@@ -736,7 +901,8 @@ function buildRichFromText(text, parseMode, extra = {}) {
         );
     }
     appendRichButtons(builder, extra);
-    if (CHAT_WATERMARK && extra.noFooter !== true) builder.footer(escHtml(CHAT_WATERMARK));
+    addMenuButton();
+    if (extra.noFooter !== true) builder.footer(escHtml(panelFooter));
     return builder;
 }
 async function safeReply(ctx, text, extra = {}) {
@@ -756,7 +922,10 @@ async function safeReply(ctx, text, extra = {}) {
             } else if (index > 0) {
                 delete chunkOptions.reply_parameters;
             }
-            const chunkExtra = index === chunks.length - 1 ? extra : {};
+            const chunkExtra =
+                index === chunks.length - 1
+                    ? { ...extra, noMenuButton: extra.noMenuButton || !isPrivileged(ctx) }
+                    : {};
             const richPayload = buildRichFromText(
                 chunks[index],
                 extra.parse_mode,
@@ -779,6 +948,7 @@ async function safeReply(ctx, text, extra = {}) {
             delete fallbackExtra.replaceable;
             delete fallbackExtra.aiMeta;
             delete fallbackExtra.noFooter;
+            delete fallbackExtra.noMenuButton;
             if (index === 0 && extra.reply_parameters) {
                 fallbackExtra.reply_parameters = extra.reply_parameters;
             } else if (index > 0) {
@@ -801,7 +971,10 @@ async function safeEdit(ctx, msgId, text, extra = {}) {
     const content = String(text ?? '');
     const options = richOptions(extra);
     delete options.reply_parameters;
-    const richPayload = buildRichFromText(content, extra.parse_mode, extra).build();
+    const richPayload = buildRichFromText(content, extra.parse_mode, {
+        ...extra,
+        noMenuButton: extra.noMenuButton || !isPrivileged(ctx)
+    }).build();
     delete options.reply_markup;
     try {
         const edited = await ctx.telegram.editMessageText(
@@ -897,10 +1070,31 @@ const bot = new Telegraf(TOKEN, {
     handlerTimeout: 600_000
 });
 bot.use(async (ctx, next) => {
-    if (ctx.callbackQuery) {
-        ctx.answerCbQuery().catch(() => {});
+    if (isPrivileged(ctx)) {
+        if (ctx.callbackQuery) {
+            ctx.answerCbQuery().catch(() => {});
+        }
+        return next();
     }
-    if (!isAllowed(ctx)) return deny(ctx);
+    if (ctx.callbackQuery) {
+        await ctx
+            .answerCbQuery(
+                getIsPublic()
+                    ? '⛔ Tombol menu tidak tersedia. Kamu hanya bisa nge-prompt langsung ke AI.'
+                    : '⛔ Bot sedang mode Private, akses dibatasi.',
+                { show_alert: true }
+            )
+            .catch(() => {});
+        return;
+    }
+    if (!ctx.message) return;
+    if (!getIsPublic()) return deny(ctx);
+    const incomingText = String(ctx.message.text || ctx.message.caption || '').trim();
+    if (incomingText.startsWith('/')) {
+        const typed = incomingText.slice(1).split(/\s+/)[0].split('@')[0].toLowerCase();
+        if (['start', 'help', 'menu'].includes(typed)) return next();
+        return denyPromptOnly(ctx);
+    }
     return next();
 });
 const MENU_BANNER = 'https://f.top4top.io/p_4014ejt871.jpg';
@@ -948,6 +1142,7 @@ async function sendCommandList(ctx) {
     const commandRows = buildCommandRows(ctx);
     const menu = new RichHTML()
         .heading(2, '⌘ Daftar Command')
+        .divider()
         .table(
             [
                 ['Command', 'Fungsi'],
@@ -1045,6 +1240,11 @@ async function sendMenuCard(ctx) {
             'Data akun dan proyek pengguna tidak ditampilkan kepada pengguna lain.'
         )
         .divider();
+    if (!isPrivileged(ctx)) {
+        menu.paragraph(
+            '💬 <b>Mode Prompt Saja</b> — kamu hanya bisa nge-prompt atau bertanya langsung ke AI. Tombol menu dan command tidak tersedia untuk akunmu.'
+        );
+    }
     const menuButtons = [
         [
             {
@@ -1092,6 +1292,7 @@ async function sendMenuCard(ctx) {
             }
         ]);
     }
+    if (!isPrivileged(ctx)) menuButtons.length = 0;
     for (const row of menuButtons) {
         menu.buttonRow(row);
     }
@@ -1152,9 +1353,10 @@ async function sendMenuCard(ctx) {
                 }
             ]);
         }
+        if (!isPrivileged(ctx)) buttons.length = 0;
         return safeReply(ctx, fallbackText, {
             parse_mode: 'HTML',
-            ...richKeyboard(buttons)
+            ...(buttons.length ? richKeyboard(buttons) : { noMenuButton: true })
         });
     }
 }
@@ -1223,7 +1425,7 @@ async function sendStatusPanel(ctx) {
                 ['Mode', `<code>${escHtml(s.mode || 'auto')}</code>`],
                 ['Effort', `<code>${escHtml(s.effort || 'medium')}</code>`],
                 ['Agent', `<code>${escHtml(s.agent || 'default')}</code>`],
-                ['Proses Aktif', isRunning ? '⏳ Sedang berjalan (/cancel)' : 'Idle'],
+                ['Proses Aktif', isRunning ? '⏳ Sedang berjalan' : 'Idle'],
                 ['Riwayat Chat', `${s.history.length} pesan`]
             ],
             {
@@ -1339,7 +1541,7 @@ async function sendModelsPanel(ctx) {
             active.type === 'custom'
                 ? 'Semua pengguna menggunakan model yang dipilih owner. Model global saat ini berasal dari custom AI provider, bukan Google Antigravity. Gunakan <code>/provider</code> untuk melihat daftar model dari provider eksternal.'
                 : 'Semua pengguna menggunakan model yang dipilih owner.',
-        buttons: [[{ text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }]]
+        footerText: ''
     });
     if (isOwner(ctx)) {
         const result = await agy.listModels(getContext(ctx));
@@ -1363,6 +1565,10 @@ async function sendModelsPanel(ctx) {
             }
         }
     }
+    panel.buttonRow([
+        { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }
+    ]);
+    appendPanelFooter(panel);
     return replyRichPanel(ctx, panel);
 }
 bot.command('models', sendModelsPanel);
@@ -1427,26 +1633,92 @@ bot.command('provider', async (ctx) => {
     }
     if (action === 'list') {
         const items = providers.listProviders();
-        const lines = items.length
-            ? items.map(
-                  (
-                      item,
-                      index
-                  ) => `${index + 1}. <b>${escHtml(item.name)}</b> — <code>${escHtml(item.id)}</code>
-   ${providerFormatLabel(item.apiFormat)} · ${item.models.length} model · ${escHtml(item.baseURL)}`
-              )
-            : ['Belum ada custom provider.'];
-        return safeReply(
-            ctx,
-            `<b>📋 AI Providers (${items.length})</b>
-
-${lines.join('\n\n')}
-
-Model aktif: <code>${escHtml(active.model)}</code>`,
-            {
-                parse_mode: 'HTML'
-            }
-        );
+        const builder = richPanel({
+            title: `📋 AI Providers (${items.length})`,
+            rows: [
+                ['Provider Aktif', escHtml(active.providerName)],
+                ['Model Aktif', `<code>${escHtml(active.model)}</code>`]
+            ],
+            footerText: ''
+        });
+        if (items.length) {
+            builder.divider();
+            builder.table(
+                [
+                    ['No', 'Provider', 'ID', 'Format', 'Model'],
+                    ...items.map((item, index) => [
+                        String(index + 1),
+                        `<b>${escHtml(item.name)}</b>`,
+                        `<code>${escHtml(item.id)}</code>`,
+                        providerFormatLabel(item.apiFormat),
+                        `${item.models.length} model`
+                    ])
+                ],
+                { bordered: true, striped: true, hasHeader: true }
+            );
+        } else {
+            builder.paragraph('Belum ada custom provider.');
+        }
+        builder.buttonRow([
+            { text: '➕ Add Provider', callbackData: 'provider:add', style: 'success' },
+            { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }
+        ]);
+        appendPanelFooter(builder);
+        return replyRichPanel(ctx, builder);
+    }
+    if (action === 'addmodels' || (action === 'model' && (args[0] || '').toLowerCase() === 'add')) {
+        if (action === 'model') args.shift();
+        const providerId = args.shift();
+        if (!providerId) {
+            return replyRichPanel(
+                ctx,
+                richPanel({
+                    title: '➕ Tambah Model (Bulk)',
+                    intro: 'Format perintahnya:',
+                    pre: '/provider addmodels <provider-id>',
+                    body: 'Setelah itu kirim daftar Model ID sekaligus, satu baris satu model.',
+                    buttons: [
+                        [
+                            {
+                                text: '📋 Provider List',
+                                callbackData: 'provider:list',
+                                style: 'primary'
+                            }
+                        ]
+                    ]
+                })
+            );
+        }
+        const inlineModels = parseModelIds(args.join(' '));
+        if (!inlineModels.length) return startBulkModels(ctx, providerId);
+        try {
+            const { item, saved, added } = saveBulkModels(providerId, inlineModels);
+            return replyRichPanel(
+                ctx,
+                richPanel({
+                    title: '✅ Model Berhasil Ditambahkan',
+                    rows: [
+                        ['Provider', `<b>${escHtml(item.name)}</b>`],
+                        ['Model Baru', `<code>${added} model</code>`],
+                        ['Total Tersimpan', `<code>${saved.length} model</code>`]
+                    ],
+                    items: inlineModels
+                        .slice(0, 20)
+                        .map((model) => `<code>${escHtml(model)}</code>`),
+                    buttons: [
+                        [
+                            {
+                                text: '📋 Provider List',
+                                callbackData: 'provider:list',
+                                style: 'primary'
+                            }
+                        ]
+                    ]
+                })
+            );
+        } catch (error) {
+            return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+        }
     }
     if (action === 'use') {
         const providerId = args.shift();
@@ -1462,17 +1734,26 @@ Model aktif: <code>${escHtml(active.model)}</code>`,
         }
         try {
             const selected = providers.setActiveCustom(providerId, modelId);
-            return safeReply(
+            return replyRichPanel(
                 ctx,
-                `✅ Model global berhasil diubah.
-Provider: <b>${escHtml(selected.providerName)}</b>
-Format: <b>${providerFormatLabel(selected.apiFormat)}</b>
-Model: <code>${escHtml(selected.model)}</code>
-
-Semua pengguna akan memakai model ini.`,
-                {
-                    parse_mode: 'HTML'
-                }
+                richPanel({
+                    title: '✅ Model Global Berhasil Diubah',
+                    rows: [
+                        ['Provider', `<b>${escHtml(selected.providerName)}</b>`],
+                        ['Format API', providerFormatLabel(selected.apiFormat)],
+                        ['Model', `<code>${escHtml(selected.model)}</code>`]
+                    ],
+                    body: 'Semua pengguna akan memakai model ini.',
+                    buttons: [
+                        [
+                            {
+                                text: '🔌 AI Provider',
+                                callbackData: 'owner:providers',
+                                style: 'primary'
+                            }
+                        ]
+                    ]
+                })
             );
         } catch (error) {
             return safeReply(ctx, `⚠️ ${esc(error.message)}`);
@@ -1485,13 +1766,21 @@ Semua pengguna akan memakai model ini.`,
                 parse_mode: 'HTML'
             });
         const selected = providers.setActiveAgy(modelId);
-        return safeReply(
+        return replyRichPanel(
             ctx,
-            `✅ Kembali ke Google Antigravity.
-Model global: <code>${escHtml(selected.model)}</code>`,
-            {
-                parse_mode: 'HTML'
-            }
+            richPanel({
+                title: '✅ Kembali ke Google Antigravity',
+                rows: [['Model Global', `<code>${escHtml(selected.model)}</code>`]],
+                buttons: [
+                    [
+                        {
+                            text: '🔌 AI Provider',
+                            callbackData: 'owner:providers',
+                            style: 'primary'
+                        }
+                    ]
+                ]
+            })
         );
     }
     if (action === 'refresh') {
@@ -1503,21 +1792,32 @@ Model global: <code>${escHtml(selected.model)}</code>`,
         const result = await providers.fetchModels(providerId);
         if (!result.ok) return safeReply(ctx, `⚠️ Gagal memperbarui model: ${esc(result.error)}`);
         const shown = result.models.slice(0, MODELS_PAGE_SIZE);
-        const more =
-            result.models.length > MODELS_PAGE_SIZE
-                ? `
-
-… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
-                : '';
-        return safeReply(
-            ctx,
-            `<b>✅ Daftar Model Diperbarui (${result.models.length})</b>
-
-${shown.map((model, index) => `${index + 1}. <code>${escHtml(model)}</code>`).join('\n')}${more}`,
-            {
-                parse_mode: 'HTML'
-            }
+        const builder = richPanel({
+            title: `✅ Daftar Model Diperbarui (${result.models.length})`,
+            rows: [['Total Model', `<code>${result.models.length} model</code>`]],
+            footerText: ''
+        });
+        builder.divider();
+        builder.table(
+            [
+                ['No', 'Model'],
+                ...shown.map((model, index) => [
+                    String(index + 1),
+                    `<code>${escHtml(model)}</code>`
+                ])
+            ],
+            { bordered: true, striped: true, hasHeader: true }
         );
+        if (result.models.length > MODELS_PAGE_SIZE) {
+            builder.paragraph(
+                `… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
+            );
+        }
+        builder.buttonRow([
+            { text: '📋 Provider List', callbackData: 'provider:list', style: 'primary' }
+        ]);
+        appendPanelFooter(builder);
+        return replyRichPanel(ctx, builder);
     }
     if (action === 'remove') {
         const providerId = args[0];
@@ -1556,21 +1856,35 @@ ${shown.map((model, index) => `${index + 1}. <code>${escHtml(model)}</code>`).jo
         const result = await providers.fetchModels(active.providerId);
         if (!result.ok) return safeReply(ctx, `⚠️ ${esc(result.error)}`);
         const shown = result.models.slice(0, MODELS_PAGE_SIZE);
-        const more =
-            result.models.length > MODELS_PAGE_SIZE
-                ? `
-
-… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
-                : '';
-        return safeReply(
-            ctx,
-            `<b>📜 Model dari ${escHtml(active.providerName)} (${result.models.length})</b>
-
-${shown.map((model, index) => `${index + 1}. <code>${escHtml(model)}</code>`).join('\n')}${more}`,
-            {
-                parse_mode: 'HTML'
-            }
+        const builder = richPanel({
+            title: `📜 Model dari ${escHtml(active.providerName)} (${result.models.length})`,
+            rows: [
+                ['Provider', `<b>${escHtml(active.providerName)}</b>`],
+                ['Total Model', `<code>${result.models.length} model</code>`]
+            ],
+            footerText: ''
+        });
+        builder.divider();
+        builder.table(
+            [
+                ['No', 'Model'],
+                ...shown.map((model, index) => [
+                    String(index + 1),
+                    `<code>${escHtml(model)}</code>`
+                ])
+            ],
+            { bordered: true, striped: true, hasHeader: true }
         );
+        if (result.models.length > MODELS_PAGE_SIZE) {
+            builder.paragraph(
+                `… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
+            );
+        }
+        builder.buttonRow([
+            { text: '📋 Provider List', callbackData: 'provider:list', style: 'primary' }
+        ]);
+        appendPanelFooter(builder);
+        return replyRichPanel(ctx, builder);
     }
     return sendProviderPanel(ctx);
 });
@@ -1766,42 +2080,33 @@ bot.action('persona:reset', async (ctx) => {
 bot.action('persona:custom', async (ctx) => {
     const chatId = String(ctx.chat.id);
     chatSteps.set(chatId, 'awaiting_persona');
-    const cancelBtn = richKeyboard([
-        [
-            {
-                ...callbackButton('❌ Batal', 'cancel_step'),
-                style: 'danger'
-            }
-        ]
-    ]);
+    const panel = richPanel({
+        title: '✍️ Persona Custom',
+        intro: 'Kirimkan <b>prompt karakter</b> yang kamu inginkan langsung di chat ini.',
+        items: [
+            'Contoh: <i>“Kamu adalah teman ngobrol yang perhatian, suka pakai kata hehe, dan sangat paham coding.”</i>',
+            'Contoh: <i>“Gunakan bahasa gaul Jakarta santai (gue/lu) dan to-the-point.”</i>'
+        ],
+        body: 'AI akan berbicara mengikuti gaya bahasa tersebut setelah disimpan.',
+        buttons: [cancelRow('cancel_step')]
+    });
     const msgId = ctx.callbackQuery?.message?.message_id;
-    const promptText = `✍️ *Kirimkan prompt karakter yang kamu inginkan:*
-
-Contoh:
-• _"Kamu adalah teman ngobrol perempuan imut yang perhatian, penyayang, suka pakai kata 'hehe', dan sangat paham coding."_
-• _"Gunakan bahasa gaul Jakarta santai (gue/lu) dan to-the-point."_
-
-Kirimkan teksnya langsung di chat ini (atau klik Batal):`;
     if (msgId) {
-        await safeEdit(ctx, msgId, promptText, {
-            parse_mode: 'Markdown',
-            ...cancelBtn
-        });
+        await editRichPanel(ctx, msgId, panel);
     } else {
-        await safeReply(ctx, promptText, {
-            parse_mode: 'Markdown',
-            ...cancelBtn
-        });
+        await replyRichPanel(ctx, panel);
     }
 });
 bot.action('cancel_step', async (ctx) => {
     const chatId = String(ctx.chat.id);
     chatSteps.delete(chatId);
+    providerDrafts.delete(chatId);
+    const panel = noticePanel('🛑 Dibatalkan', 'Pengaturan dibatalkan, tidak ada yang disimpan.');
     const msgId = ctx.callbackQuery?.message?.message_id;
     if (msgId) {
-        await safeEdit(ctx, msgId, '❌ Pengaturan dibatalkan.');
+        await editRichPanel(ctx, msgId, panel);
     } else {
-        await safeReply(ctx, '❌ Pengaturan dibatalkan.');
+        await replyRichPanel(ctx, panel);
     }
 });
 function githubConnectedPanel(user) {
@@ -1864,14 +2169,6 @@ bot.command(['githubauth', 'ghauth'], async (ctx) => {
         );
     }
     chatSteps.set(chatId, 'awaiting_github_token');
-    const cancelBtn = richKeyboard([
-        [
-            {
-                ...callbackButton('❌ Batal', 'cancel_step'),
-                style: 'danger'
-            }
-        ]
-    ]);
     return replyRichPanel(
         ctx,
         richPanel({
@@ -1883,7 +2180,7 @@ bot.command(['githubauth', 'ghauth'], async (ctx) => {
                 'Salin token (misal <code>ghp_...</code>), lalu kirimkan langsung ke chat ini.'
             ],
             body: '<i>Pesan berisi token akan langsung dihapus bot demi keamanan.</i>',
-            buttons: [[{ text: '❌ Batal', callbackData: 'cancel_step', style: 'danger' }]]
+            buttons: [cancelRow('cancel_step')]
         })
     );
 });
@@ -1918,14 +2215,6 @@ bot.command(['vercelauth', 'vcauth'], async (ctx) => {
         );
     }
     chatSteps.set(chatId, 'awaiting_vercel_token');
-    const cancelBtn = richKeyboard([
-        [
-            {
-                ...callbackButton('❌ Batal', 'cancel_step'),
-                style: 'danger'
-            }
-        ]
-    ]);
     return replyRichPanel(
         ctx,
         richPanel({
@@ -1936,7 +2225,7 @@ bot.command(['vercelauth', 'vcauth'], async (ctx) => {
                 'Salin token lalu kirimkan langsung ke chat ini.'
             ],
             body: '<i>Pesan berisi token akan langsung dihapus bot demi keamanan.</i>',
-            buttons: [[{ text: '❌ Batal', callbackData: 'cancel_step', style: 'danger' }]]
+            buttons: [cancelRow('cancel_step')]
         })
     );
 });
@@ -2040,26 +2329,18 @@ async function handleAddSkill(ctx, skillArg) {
     const chatId = String(ctx.chat.id);
     if (!arg) {
         chatSteps.set(chatId, 'awaiting_skill_repo');
-        const cancelBtn = richKeyboard([
-            [
-                {
-                    ...callbackButton('❌ Batal', 'cancel_step'),
-                    style: 'danger'
-                }
-            ]
-        ]);
-        return safeReply(
+        return replyRichPanel(
             ctx,
-            `📦 *Tambah Skill Baru dari GitHub*
-
-Kirimkan link repository GitHub yang ingin kamu pasang:
-Contoh: \`https://github.com/owner/nama-skill\` atau \`owner/nama-skill\`
-
-_Atau ketik langsung:_ \`/addskills <link github>\``,
-            {
-                parse_mode: 'Markdown',
-                ...cancelBtn
-            }
+            richPanel({
+                title: '📦 Tambah Skill Baru dari GitHub',
+                intro: 'Kirimkan <b>link repository GitHub</b> skill yang ingin kamu pasang.',
+                items: [
+                    'Contoh: <code>https://github.com/owner/nama-skill</code>',
+                    'Atau cukup: <code>owner/nama-skill</code>'
+                ],
+                body: 'Skill dari repo tersebut akan diunduh dan dipasang otomatis.',
+                buttons: [cancelRow('cancel_step')]
+            })
         );
     }
     const waitMsg = await safeReply(ctx, `⏳ Mengunduh dan memasang skill dari \`${esc(arg)}\`…`, {
@@ -2856,8 +3137,8 @@ bot.command('broadcast', async (ctx) => {
             richPanel({
                 title: '📢 Kirim Pesan Broadcast',
                 intro: 'Silakan kirimkan teks atau media yang ingin di-broadcast ke semua pengguna bot.',
-                items: ['Ketik <code>/cancel</code> untuk membatalkan.'],
-                buttons: [[{ text: '❌ Batal', callbackData: 'cancel_step', style: 'danger' }]]
+                body: 'Kirim teks atau media-nya sekarang, atau tekan tombol Batal.',
+                buttons: [cancelRow('cancel_step')]
             })
         );
     }
@@ -2890,25 +3171,7 @@ async function sendProviderPanel(ctx) {
             ['Global Model', `<code>${escHtml(active.model)}</code>`],
             ['Saved Providers', `<code>${list.length} provider</code>`]
         ],
-        buttons: [
-            [
-                { text: '➕ Add Provider', callbackData: 'provider:add', style: 'success' },
-                { text: '📋 Provider List', callbackData: 'provider:list', style: 'primary' }
-            ],
-            [
-                { text: '📜 Semua Model', callbackData: 'provider:allmodels:1', style: 'primary' },
-                { text: '🧪 Test Active', callbackData: 'provider:test', style: 'primary' }
-            ],
-            [
-                {
-                    text: '🔄 Refresh Models',
-                    callbackData: 'provider:refresh_active',
-                    style: 'primary'
-                },
-                { text: '⚙️ AGY Native', callbackData: 'provider:native', style: 'primary' }
-            ],
-            [{ text: '✖ Close', callbackData: 'provider:close', style: 'danger' }]
-        ]
+        footerText: ''
     });
     if (list.length) {
         builder.divider();
@@ -2932,6 +3195,20 @@ async function sendProviderPanel(ctx) {
     builder.paragraph(
         '<i>Semua pengguna mengikuti model global pilihan owner. API Key tidak ditampilkan.</i>'
     );
+    builder.buttonRow([
+        { text: '➕ Add Provider', callbackData: 'provider:add', style: 'success' },
+        { text: '📋 Provider List', callbackData: 'provider:list', style: 'primary' }
+    ]);
+    builder.buttonRow([
+        { text: '📜 Semua Model', callbackData: 'provider:allmodels:1', style: 'primary' },
+        { text: '🧪 Test Active', callbackData: 'provider:test', style: 'primary' }
+    ]);
+    builder.buttonRow([
+        { text: '🔄 Refresh Models', callbackData: 'provider:refresh_active', style: 'primary' },
+        { text: '⚙️ AGY Native', callbackData: 'provider:native', style: 'primary' }
+    ]);
+    builder.buttonRow([{ text: '✖ Close', callbackData: 'provider:close', style: 'danger' }]);
+    appendPanelFooter(builder);
     return replyRichPanel(ctx, builder);
 }
 bot.action('owner:providers', async (ctx) => {
@@ -2962,7 +3239,19 @@ bot.action('provider:cancel_add', async (ctx) => {
     try {
         await ctx.answerCbQuery('Dibatalkan');
     } catch {}
-    return safeReply(ctx, '🛑 Penambahan provider dibatalkan.');
+    return replyRichPanel(
+        ctx,
+        richPanel({
+            title: '🛑 Penambahan Provider Dibatalkan',
+            intro: 'Tidak ada provider baru yang disimpan.',
+            buttons: [
+                [
+                    { text: '🔌 AI Provider', callbackData: 'owner:providers', style: 'primary' },
+                    { text: '⬅️ Kembali ke Menu', callbackData: 'act:back_menu', style: 'primary' }
+                ]
+            ]
+        })
+    );
 });
 bot.action('provider:list', async (ctx) => {
     if (!isOwner(ctx)) return;
@@ -3030,6 +3319,10 @@ bot.action(/^provider:detail:([a-zA-Z0-9_-]+)(?::(\d+))?$/, async (ctx) => {
                 style: 'primary'
             },
             {
+                ...callbackButton('➕ Tambah Model (Bulk)', `provider:addmodels:${item.id}`),
+                style: 'success'
+            },
+            {
                 ...callbackButton('🗑 Remove Provider', `provider:remove:${item.id}`),
                 style: 'danger'
             },
@@ -3054,6 +3347,13 @@ bot.action(/^provider:detail:([a-zA-Z0-9_-]+)(?::(\d+))?$/, async (ctx) => {
             buttons: rows
         })
     );
+});
+bot.action(/^provider:addmodels:([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    return startBulkModels(ctx, ctx.match[1]);
 });
 bot.action(/^provider:models:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
     if (!isOwner(ctx)) return;
@@ -3087,7 +3387,7 @@ bot.action(/^provider:models:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
     const builder = richPanel({
         title: `📜 Semua Model — ${escHtml(item.name)} (${total})`,
         rows: [['Halaman', `<code>${page}/${totalPages}</code>`]],
-        buttons: keyboard
+        footerText: ''
     });
     builder.table(
         [
@@ -3099,6 +3399,8 @@ bot.action(/^provider:models:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
         ],
         { bordered: true, striped: true, hasHeader: true }
     );
+    for (const row of keyboard) builder.buttonRow(toRichButtons(row));
+    appendPanelFooter(builder);
     return replyRichPanel(ctx, builder);
 });
 bot.action(/^provider:allmodels:(\d+)$/, async (ctx) => {
@@ -3140,7 +3442,7 @@ bot.action(/^provider:allmodels:(\d+)$/, async (ctx) => {
     const builder = richPanel({
         title: `📜 Semua Model — Semua Provider (${total})`,
         rows: [['Halaman', `<code>${page}/${totalPages}</code>`]],
-        buttons: keyboard
+        footerText: ''
     });
     builder.table(
         [
@@ -3153,6 +3455,8 @@ bot.action(/^provider:allmodels:(\d+)$/, async (ctx) => {
         ],
         { bordered: true, striped: true, hasHeader: true }
     );
+    for (const row of keyboard) builder.buttonRow(toRichButtons(row));
+    appendPanelFooter(builder);
     return replyRichPanel(ctx, builder);
 });
 bot.action(/^provider:choose:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
@@ -3165,13 +3469,26 @@ bot.action(/^provider:choose:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
         try {
             await ctx.answerCbQuery('Global model updated');
         } catch {}
-        const text = `✅ Model global diubah
-Provider: <b>${escHtml(selected.providerName)}</b>
-Format: <b>${providerFormatLabel(selected.apiFormat)}</b>
-Model: <code>${escHtml(selected.model)}</code>`;
-        return safeReply(ctx, text, {
-            parse_mode: 'HTML'
-        });
+        return replyRichPanel(
+            ctx,
+            richPanel({
+                title: '✅ Model Global Diubah',
+                rows: [
+                    ['Provider', `<b>${escHtml(selected.providerName)}</b>`],
+                    ['Format API', providerFormatLabel(selected.apiFormat)],
+                    ['Model', `<code>${escHtml(selected.model)}</code>`]
+                ],
+                buttons: [
+                    [
+                        {
+                            text: '📋 Provider List',
+                            callbackData: 'provider:list',
+                            style: 'primary'
+                        }
+                    ]
+                ]
+            })
+        );
     } catch (error) {
         try {
             await ctx.answerCbQuery('Gagal memilih model');
@@ -3226,11 +3543,22 @@ bot.action('provider:native', async (ctx) => {
         try {
             await ctx.answerCbQuery('Switched to AGY Native');
         } catch {}
-        const text = `✅ Kembali ke AGY Native
-Model global: <code>${escHtml(selected.model)}</code>`;
-        return safeReply(ctx, text, {
-            parse_mode: 'HTML'
-        });
+        return replyRichPanel(
+            ctx,
+            richPanel({
+                title: '✅ Kembali ke AGY Native',
+                rows: [['Model Global', `<code>${escHtml(selected.model)}</code>`]],
+                buttons: [
+                    [
+                        {
+                            text: '🔌 AI Provider',
+                            callbackData: 'owner:providers',
+                            style: 'primary'
+                        }
+                    ]
+                ]
+            })
+        );
     } catch (error) {
         return safeReply(ctx, `⚠️ ${esc(error.message)}`);
     }
@@ -3275,8 +3603,8 @@ bot.action('owner:broadcast', async (ctx) => {
         richPanel({
             title: '📢 Kirim Pesan Broadcast',
             intro: 'Silakan kirimkan teks atau media yang ingin di-broadcast ke semua pengguna bot sekarang.',
-            items: ['Ketik <code>/cancel</code> untuk membatalkan.'],
-            buttons: [[{ text: '❌ Batal', callbackData: 'cancel_step', style: 'danger' }]]
+            body: 'Kirim teks atau media-nya sekarang, atau tekan tombol Batal.',
+            buttons: [cancelRow('cancel_step')]
         })
     );
 });
@@ -3292,12 +3620,15 @@ async function startLoginFlow(ctx, isAddAccount = false) {
     const chatId = String(ctx.chat.id);
     const uctx = getContext(ctx);
     if (pendingLogins.has(chatId)) {
-        return safeReply(
+        return replyRichPanel(
             ctx,
-            '⏳ Sesi login masih menunggu. Tempel kode `4/0AX...` atau kirim /cancel untuk batal.',
-            {
-                parse_mode: 'Markdown'
-            }
+            richPanel({
+                title: '⏳ Sesi Login Masih Menunggu',
+                intro: 'Tempel kode autentikasi <code>4/0AX...</code> atau seluruh URL callback ke chat ini.',
+                buttons: [
+                    [{ text: '✖ Batal Login', callbackData: 'cancel_proc', style: 'danger' }]
+                ]
+            })
         );
     }
     const titlePrefix = isAddAccount
@@ -3372,7 +3703,7 @@ ${esc(login.buf).slice(0, 1500)}
         ],
         [
             {
-                ...callbackButton('❌ Batal Login', 'cancel_proc'),
+                ...callbackButton('✖ Batal Login', 'cancel_proc'),
                 style: 'danger'
             }
         ]
@@ -3392,7 +3723,7 @@ ${esc(login.buf).slice(0, 1500)}
             ],
             buttons: [
                 [{ text: '🔗 Login dengan Google Antigravity', url, style: 'primary' }],
-                [{ text: '❌ Batal Login', callbackData: 'cancel_proc', style: 'danger' }]
+                [{ text: '✖ Batal Login', callbackData: 'cancel_proc', style: 'danger' }]
             ]
         })
     );
@@ -3487,12 +3818,7 @@ async function sendAccountList(ctx) {
     const builder = richPanel({
         title: `👥 Daftar Akun Antigravity (${accList.length} Akun)`,
         intro: '⚡ <b>Auto-Failover:</b> Aktif (otomatis ganti akun jika limit)',
-        buttons: [
-            [
-                { text: '➕ Tambah Akun', callbackData: 'act:addaccount', style: 'success' },
-                { text: '🔄 Cek Kuota', callbackData: 'act:quota', style: 'primary' }
-            ]
-        ]
+        footerText: ''
     });
     builder.table(
         [
@@ -3509,6 +3835,11 @@ async function sendAccountList(ctx) {
     builder.paragraph(
         'Ganti manual: <code>/switchaccount &lt;nomor|email&gt;</code> · Hapus akun: <code>/delaccount &lt;nomor|email&gt;</code>'
     );
+    builder.buttonRow([
+        { text: '➕ Tambah Akun', callbackData: 'act:addaccount', style: 'success' },
+        { text: '🔄 Cek Kuota', callbackData: 'act:quota', style: 'primary' }
+    ]);
+    appendPanelFooter(builder);
     return replyRichPanel(ctx, builder);
 }
 bot.command(['listaccount', 'listaccounts', 'accounts', 'accs'], sendAccountList);
@@ -3629,6 +3960,7 @@ async function saveFileFromCtx(ctx) {
     };
 }
 async function handleAgyRequest(ctx, userText, opts = {}) {
+    if (!canPrompt(ctx)) return deny(ctx);
     const chatId = String(ctx.chat.id);
     const replyToMessageId = opts.replyToMessageId || ctx.message?.message_id || null;
     const replyExtra = replyToMessageId
@@ -3640,9 +3972,15 @@ async function handleAgyRequest(ctx, userText, opts = {}) {
         }
         : {};
     if (busy.has(chatId)) {
-        await safeReply(
+        await replyRichPanel(
             ctx,
-            '⏳ Masih memproses permintaan sebelumnya. Gunakan /cancel jika ingin membatalkan.',
+            richPanel({
+                title: '⏳ Masih Memproses',
+                intro: 'Permintaan sebelumnya masih berjalan. Tunggu sebentar, atau batalkan prosesnya.',
+                buttons: isPrivileged(ctx)
+                    ? [[{ text: '✖ Batalkan Proses', callbackData: 'cancel_proc', style: 'danger' }]]
+                    : undefined
+            }),
             { ...replyExtra }
         );
         return;
@@ -3947,28 +4285,30 @@ ${esc(err)}`,
                 full.trim().slice(-200)
             );
         const actionButtons = [];
-        if (endsWithApprovalQuestion) {
+        if (endsWithApprovalQuestion && isPrivileged(ctx)) {
             actionButtons.push([
                 {
                     ...callbackButton('✅ Setujui & Lanjutkan', 'act:accept'),
                     style: 'success'
                 },
                 {
-                    ...callbackButton('❌ Batal', 'act:reject'),
+                    ...callbackButton('✖ Batal', 'act:reject'),
                     style: 'danger'
                 }
             ]);
         }
-        actionButtons.push([
-            {
-                ...callbackButton('📁 Workspace', 'act:files'),
-                style: 'primary'
-            },
-            {
-                ...callbackButton('🔄 Sesi Baru', 'act:new'),
-                style: 'danger'
-            }
-        ]);
+        if (isPrivileged(ctx)) {
+            actionButtons.push([
+                {
+                    ...callbackButton('📁 Workspace', 'act:files'),
+                    style: 'primary'
+                },
+                {
+                    ...callbackButton('🔄 Sesi Baru', 'act:new'),
+                    style: 'danger'
+                }
+            ]);
+        }
         const finalKeyboard = richKeyboard(actionButtons);
         const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
         const toolSummary = toolCalls.length
@@ -4101,7 +4441,75 @@ ${esc(err)}
 async function handleFileMessage(ctx) {
     try {
         const chatId = String(ctx.chat.id);
-        if (chatSteps.get(chatId) === 'awaiting_broadcast') {
+        if (chatSteps.get(chatId) === 'awaiting_provider_models') {
+        if (!isOwner(ctx)) {
+            chatSteps.delete(chatId);
+            providerDrafts.delete(chatId);
+            return safeReply(ctx, '⛔ Hanya owner yang dapat mengatur provider.');
+        }
+        if (trimmed.startsWith('/')) {
+            chatSteps.delete(chatId);
+            providerDrafts.delete(chatId);
+            if (trimmed.toLowerCase().startsWith('/cancel')) {
+                return safeReply(ctx, '🛑 Penambahan model dibatalkan.');
+            }
+        } else {
+            const draft = providerDrafts.get(chatId) || {};
+            const modelIds = parseModelIds(trimmed);
+            if (!modelIds.length) {
+                return replyRichPanel(
+                    ctx,
+                    richPanel({
+                        title: '⚠️ Model ID Tidak Terbaca',
+                        intro: 'Tidak ada Model ID yang bisa dibaca dari pesanmu.',
+                        body: 'Tempel daftar Model ID sekaligus — satu baris satu model, boleh pakai penomoran.',
+                        pre: `1. model-pertama
+2. model-kedua
+3. model-ketiga`,
+                        buttons: [cancelRow('cancel_step')]
+                    })
+                );
+            }
+            try {
+                const { item, saved, added } = saveBulkModels(draft.providerId, modelIds);
+                chatSteps.delete(chatId);
+                providerDrafts.delete(chatId);
+                return replyRichPanel(
+                    ctx,
+                    richPanel({
+                        title: '✅ Model Berhasil Ditambahkan',
+                        rows: [
+                            ['Provider', `<b>${escHtml(item.name)}</b>`],
+                            ['Model Baru', `<code>${added} model</code>`],
+                            ['Total Tersimpan', `<code>${saved.length} model</code>`]
+                        ],
+                        items: modelIds
+                            .slice(0, 20)
+                            .map((model) => `<code>${escHtml(model)}</code>`),
+                        buttons: [
+                            [
+                                {
+                                    text: '📋 Provider List',
+                                    callbackData: 'provider:list',
+                                    style: 'primary'
+                                },
+                                {
+                                    text: '⬅️ Kembali ke Menu',
+                                    callbackData: 'act:back_menu',
+                                    style: 'primary'
+                                }
+                            ]
+                        ]
+                    })
+                );
+            } catch (error) {
+                chatSteps.delete(chatId);
+                providerDrafts.delete(chatId);
+                return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+            }
+        }
+    }
+    if (chatSteps.get(chatId) === 'awaiting_broadcast') {
             chatSteps.delete(chatId);
             const photo = ctx.message.photo ? ctx.message.photo.slice(-1)[0] : null;
             const caption = (ctx.message.caption || '').trim();
@@ -4423,8 +4831,8 @@ async function routeNaturalIntent(ctx, text) {
                 richPanel({
                     title: '📢 Kirim Pesan Broadcast',
                     intro: 'Silakan kirimkan teks atau media yang ingin di-broadcast ke semua pengguna bot.',
-                    items: ['Ketik <code>/cancel</code> untuk membatalkan.'],
-                    buttons: [[{ text: '❌ Batal', callbackData: 'cancel_step', style: 'danger' }]]
+                    body: 'Kirim teks atau media-nya sekarang, atau tekan tombol Batal.',
+                    buttons: [cancelRow('cancel_step')]
                 })
             );
             return true;
@@ -4479,14 +4887,22 @@ bot.on('text', async (ctx, next) => {
                 draft.name = trimmed.slice(0, 60);
                 providerDrafts.set(chatId, draft);
                 chatSteps.set(chatId, 'provider_base_url');
-                return safeReply(
+                return replyRichPanel(
                     ctx,
-                    draft.apiFormat === 'anthropic'
-                        ? '🌐 Kirim Base URL Anthropic. Contoh: <code>https://zakkistore.id/api/ai/anthropic</code>'
-                        : '🌐 Kirim Base URL API. Contoh: <code>https://maikaverse.cv/v1</code>',
-                    {
-                        parse_mode: 'HTML'
-                    }
+                    providerStepPanel({
+                        step: 3,
+                        title: '🌐 Base URL Provider',
+                        intro:
+                            draft.apiFormat === 'anthropic'
+                                ? 'Kirim <b>Base URL Anthropic</b> provider kamu.'
+                                : 'Kirim <b>Base URL API</b> provider kamu.',
+                        draft,
+                        body: 'Contoh formatnya:',
+                        pre:
+                            draft.apiFormat === 'anthropic'
+                                ? 'https://api.example.com/anthropic'
+                                : 'https://api.example.com/v1'
+                    })
                 );
             }
             if (providerStep === 'provider_base_url') {
@@ -4504,12 +4920,36 @@ bot.on('text', async (ctx, next) => {
                     draft.baseURL = trimmed.replace(/\/+$/, '');
                     providerDrafts.set(chatId, draft);
                     chatSteps.set(chatId, 'provider_api_key');
-                    return safeReply(
+                    return replyRichPanel(
                         ctx,
-                        '🔑 Kirim API Key provider. Pesan API Key akan dihapus dari chat setelah diterima.'
+                        providerStepPanel({
+                            step: 4,
+                            title: '🔑 API Key Provider',
+                            intro: 'Kirim <b>API Key</b> provider kamu.',
+                            draft,
+                            items: [
+                                'Pesan berisi API Key akan <b>langsung dihapus</b> dari chat setelah diterima.',
+                                'API Key disimpan terenkripsi dan tidak pernah ditampilkan lagi.'
+                            ],
+                            body: 'Contoh formatnya:',
+                            pre: 'sk-xxxxxxxxxxxxxxxx'
+                        })
                     );
                 } catch (error) {
-                    return safeReply(ctx, `⚠️ Base URL tidak valid: ${esc(error.message)}`);
+                    return replyRichPanel(
+                        ctx,
+                        providerStepPanel({
+                            step: 3,
+                            title: '⚠️ Base URL Tidak Valid',
+                            intro: escHtml(error.message),
+                            draft,
+                            body: 'Kirim ulang Base URL yang benar. Contoh formatnya:',
+                            pre:
+                                draft.apiFormat === 'anthropic'
+                                    ? 'https://api.example.com/anthropic'
+                                    : 'https://api.example.com/v1'
+                        })
+                    );
                 }
             }
             if (providerStep === 'provider_api_key') {
@@ -4530,38 +4970,55 @@ bot.on('text', async (ctx, next) => {
                     providerDrafts.set(chatId, draft);
                     const result = await providers.fetchModels(created.id);
                     chatSteps.set(chatId, 'provider_model');
+                    draft.name = created.name;
+                    draft.baseURL = created.baseURL;
+                    draft.apiFormat = created.apiFormat;
+                    providerDrafts.set(chatId, draft);
                     if (result.ok) {
                         const shown = result.models.slice(0, MODELS_PAGE_SIZE);
-                        const list = shown
-                            .map((model) => `• <code>${escHtml(model)}</code>`)
-                            .join('\n');
-                        const more =
-                            result.models.length > MODELS_PAGE_SIZE
-                                ? `
-
-… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya. Gunakan /provider → 📜 Lihat Semua Model untuk melihat semuanya per halaman.`
-                                : '';
-                        const text = `✅ Provider <b>${escHtml(created.name)}</b> tersimpan.
-ID: <code>${escHtml(created.id)}</code>
-Format: <b>${providerFormatLabel(created.apiFormat)}</b>
-
-<b>Model Ditemukan (${result.models.length})</b>
-${list}${more}
-
-Kirim satu Model ID yang ingin dijadikan model global aktif.`;
-                        return safeReply(ctx, text, {
-                            parse_mode: 'HTML'
+                        const builder = providerStepPanel({
+                            step: 5,
+                            title: '🤖 Pilih Model Global',
+                            intro: `Provider <b>${escHtml(created.name)}</b> tersimpan dan daftar model berhasil diambil.`,
+                            draft,
+                            body: 'Kirim satu Model ID untuk dijadikan model global aktif, atau tempel banyak Model ID sekaligus (satu baris satu model) untuk disimpan semua — model pertama yang jadi aktif.',
+                            deferCancel: true
                         });
-                    }
-                    return safeReply(
-                        ctx,
-                        `⚠️ Provider tersimpan (format ${providerFormatLabel(created.apiFormat)}), tetapi daftar model otomatis gagal diambil.
-${esc(result.error)}
-
-Kirim Model ID secara manual untuk mengaktifkannya.`,
-                        {
-                            parse_mode: 'HTML'
+                        builder.divider();
+                        builder.heading(3, `📜 Model Ditemukan (${result.models.length})`);
+                        builder.table(
+                            [
+                                ['No', 'Model'],
+                                ...shown.map((model, index) => [
+                                    String(index + 1),
+                                    `<code>${escHtml(model)}</code>`
+                                ])
+                            ],
+                            { bordered: true, striped: true, hasHeader: true }
+                        );
+                        if (result.models.length > MODELS_PAGE_SIZE) {
+                            builder.paragraph(
+                                `… dan ${result.models.length - MODELS_PAGE_SIZE} model lainnya.`
+                            );
                         }
+                        builder.buttonRow(cancelRow('provider:cancel_add'));
+                        appendPanelFooter(builder);
+                        return replyRichPanel(ctx, builder);
+                    }
+                    return replyRichPanel(
+                        ctx,
+                        providerStepPanel({
+                            step: 5,
+                            title: '🤖 Kirim Model ID Manual',
+                            intro: `Provider <b>${escHtml(created.name)}</b> tersimpan, tetapi daftar model otomatis gagal diambil.`,
+                            draft,
+                            pre: String(result.error || '').slice(0, 500),
+                            items: [
+                                'Tempel daftar Model ID sekaligus — satu baris satu model, boleh pakai penomoran, koma, atau spasi.',
+                                'Semua model akan disimpan, model pertama jadi model global aktif.',
+                                'Contoh: <code>1. model-pertama</code>, <code>2. model-kedua</code>'
+                            ]
+                        })
                     );
                 } catch (error) {
                     chatSteps.delete(chatId);
@@ -4570,25 +5027,69 @@ Kirim Model ID secara manual untuk mengaktifkannya.`,
                 }
             }
             if (providerStep === 'provider_model') {
-                const modelId = trimmed;
+                const modelIds = parseModelIds(trimmed);
+                if (!modelIds.length) {
+                    return replyRichPanel(
+                        ctx,
+                        providerStepPanel({
+                            step: 5,
+                            title: '⚠️ Model ID Tidak Terbaca',
+                            intro: 'Tidak ada Model ID yang bisa dibaca dari pesanmu.',
+                            draft,
+                            body: 'Kirim satu Model ID, atau tempel daftarnya sekaligus — satu baris satu model, boleh pakai penomoran.',
+                            pre: `1. model-pertama
+2. model-kedua
+3. model-ketiga`
+                        })
+                    );
+                }
                 try {
-                    const selected = providers.setActiveCustom(draft.providerId, modelId);
+                    const { saved, added } = saveBulkModels(draft.providerId, modelIds);
+                    const selected = providers.setActiveCustom(draft.providerId, modelIds[0]);
                     chatSteps.delete(chatId);
                     providerDrafts.delete(chatId);
-                    return safeReply(
+                    return replyRichPanel(
                         ctx,
-                        `🎉 <b>Provider berhasil diaktifkan!</b>
-Provider: <b>${escHtml(selected.providerName)}</b>
-Format: <b>${providerFormatLabel(selected.apiFormat)}</b>
-Model global: <code>${escHtml(selected.model)}</code>
-
-Semua pengguna akan memakai model ini saat bot dalam mode Public.`,
-                        {
-                            parse_mode: 'HTML'
-                        }
+                        richPanel({
+                            title: '🎉 Provider Berhasil Diaktifkan!',
+                            rows: [
+                                ['Provider', `<b>${escHtml(selected.providerName)}</b>`],
+                                ['Format API', providerFormatLabel(selected.apiFormat)],
+                                ['Model Global Aktif', `<code>${escHtml(selected.model)}</code>`],
+                                ['Model Baru Tersimpan', `<code>${added} model</code>`],
+                                ['Total Model Tersimpan', `<code>${saved.length} model</code>`]
+                            ],
+                            items: modelIds
+                                .slice(0, 20)
+                                .map((model) => `<code>${escHtml(model)}</code>`),
+                            body: 'Semua pengguna akan memakai model global ini saat bot dalam mode Public.',
+                            buttons: [
+                                [
+                                    {
+                                        text: '📋 Provider List',
+                                        callbackData: 'provider:list',
+                                        style: 'primary'
+                                    },
+                                    {
+                                        text: '⬅️ Kembali ke Menu',
+                                        callbackData: 'act:back_menu',
+                                        style: 'primary'
+                                    }
+                                ]
+                            ]
+                        })
                     );
                 } catch (error) {
-                    return safeReply(ctx, `⚠️ ${esc(error.message)}`);
+                    return replyRichPanel(
+                        ctx,
+                        providerStepPanel({
+                            step: 5,
+                            title: '⚠️ Gagal Mengaktifkan Provider',
+                            intro: escHtml(error.message),
+                            draft,
+                            body: 'Kirim ulang Model ID-nya, satu baris satu model kalau banyak.'
+                        })
+                    );
                 }
             }
         }
@@ -4776,19 +5277,27 @@ Kuota: ${esc(String(q.error || res.out).slice(0, 800))}`,
         }
         if (trimmed.startsWith('/')) {
         } else {
-            await safeReply(
+            await replyRichPanel(
                 ctx,
-                '⏳ Menunggu kode login. Tempel kode `4/0AX...` atau kirim /cancel untuk batal.'
+                richPanel({
+                    title: '⏳ Menunggu Kode Login',
+                    intro: 'Tempel kode autentikasi <code>4/0AX...</code> atau seluruh URL callback ke chat ini.',
+                    buttons: [
+                        [{ text: '✖ Batal Login', callbackData: 'cancel_proc', style: 'danger' }]
+                    ]
+                })
             );
             return;
         }
     }
     if (!trimmed.startsWith('/')) {
-        const handled = await routeNaturalIntent(ctx, trimmed).catch((err) => {
-            logger.error('[routeNaturalIntent error]', err);
-            return false;
-        });
-        if (handled) return;
+        if (isPrivileged(ctx)) {
+            const handled = await routeNaturalIntent(ctx, trimmed).catch((err) => {
+                logger.error('[routeNaturalIntent error]', err);
+                return false;
+            });
+            if (handled) return;
+        }
         handleAgyRequest(ctx, trimmed).catch((err) =>
             logger.error('[handleAgyRequest error]', err)
         );
