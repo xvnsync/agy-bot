@@ -393,6 +393,57 @@ function noticePanel(title, body, buttons) {
 function callbackButton(text, callbackData) {
     return { text, callback_data: callbackData };
 }
+function providerFormatLabel(apiFormat) {
+    return apiFormat === 'anthropic' ? 'Anthropic' : 'OpenAI-compatible (/v1)';
+}
+async function startProviderAdd(ctx) {
+    providerDrafts.set(String(ctx.chat.id), {});
+    chatSteps.set(String(ctx.chat.id), 'provider_format');
+    return replyRichPanel(
+        ctx,
+        richPanel({
+            title: '➕ Add AI Provider',
+            intro: 'Pilih format API provider-nya dulu.',
+            rows: [
+                ['OpenAI-compatible', 'Base URL biasanya berakhiran <code>/v1</code>'],
+                ['Anthropic', 'Base URL format Anthropic, contoh <code>/api/ai/anthropic</code>']
+            ],
+            buttons: [
+                [
+                    {
+                        text: '🔌 OpenAI-compatible (/v1)',
+                        callbackData: 'provider:format:openai',
+                        style: 'primary'
+                    }
+                ],
+                [
+                    {
+                        text: '🧠 Anthropic',
+                        callbackData: 'provider:format:anthropic',
+                        style: 'success'
+                    }
+                ],
+                [{ text: '✖ Batal', callbackData: 'provider:cancel_add', style: 'danger' }]
+            ]
+        })
+    );
+}
+async function continueProviderAdd(ctx, apiFormat) {
+    const draft = providerDrafts.get(String(ctx.chat.id)) || {};
+    draft.apiFormat = apiFormat === 'anthropic' ? 'anthropic' : 'openai';
+    providerDrafts.set(String(ctx.chat.id), draft);
+    chatSteps.set(String(ctx.chat.id), 'provider_name');
+    const text = `<b>➕ Add AI Provider</b>
+Format: <b>${providerFormatLabel(draft.apiFormat)}</b>
+
+Kirim nama provider.
+Contoh: <code>${draft.apiFormat === 'anthropic' ? 'Zakkistore Anthropic' : 'Maika Gateway'}</code>
+
+/cancel untuk membatalkan.`;
+    return safeReply(ctx, text, {
+        parse_mode: 'HTML'
+    });
+}
 
 function urlButton(text, url) {
     return { text, url };
@@ -1372,18 +1423,7 @@ bot.command('provider', async (ctx) => {
     const action = (args.shift() || 'help').toLowerCase();
     const active = providers.getActivePublic();
     if (action === 'add') {
-        providerDrafts.set(String(ctx.chat.id), {});
-        chatSteps.set(String(ctx.chat.id), 'provider_name');
-        return safeReply(
-            ctx,
-            `➕ <b>Tambah AI Provider</b>
-
-Kirim nama provider. Contoh: <code>Maika Gateway</code>
-Ketik /cancel untuk membatalkan.`,
-            {
-                parse_mode: 'HTML'
-            }
-        );
+        return startProviderAdd(ctx);
     }
     if (action === 'list') {
         const items = providers.listProviders();
@@ -1393,7 +1433,7 @@ Ketik /cancel untuk membatalkan.`,
                       item,
                       index
                   ) => `${index + 1}. <b>${escHtml(item.name)}</b> — <code>${escHtml(item.id)}</code>
-   ${item.models.length} model · ${escHtml(item.baseURL)}`
+   ${providerFormatLabel(item.apiFormat)} · ${item.models.length} model · ${escHtml(item.baseURL)}`
               )
             : ['Belum ada custom provider.'];
         return safeReply(
@@ -1426,6 +1466,7 @@ Model aktif: <code>${escHtml(active.model)}</code>`,
                 ctx,
                 `✅ Model global berhasil diubah.
 Provider: <b>${escHtml(selected.providerName)}</b>
+Format: <b>${providerFormatLabel(selected.apiFormat)}</b>
 Model: <code>${escHtml(selected.model)}</code>
 
 Semua pengguna akan memakai model ini.`,
@@ -2843,6 +2884,9 @@ async function sendProviderPanel(ctx) {
         title: '🔌 AI Provider Manager',
         rows: [
             ['Global Provider', escHtml(active.providerName)],
+            ...(active.type === 'custom'
+                ? [['Format API', providerFormatLabel(active.apiFormat)]]
+                : []),
             ['Global Model', `<code>${escHtml(active.model)}</code>`],
             ['Saved Providers', `<code>${list.length} provider</code>`]
         ],
@@ -2871,11 +2915,12 @@ async function sendProviderPanel(ctx) {
         builder.heading(3, `📋 Saved Providers (${list.length})`);
         builder.table(
             [
-                ['No', 'Provider', 'ID', 'Model'],
+                ['No', 'Provider', 'ID', 'Format', 'Model'],
                 ...list.map((item, index) => [
                     String(index + 1),
                     `<b>${escHtml(item.name)}</b>`,
                     `<code>${escHtml(item.id)}</code>`,
+                    providerFormatLabel(item.apiFormat),
                     `${item.models.length} model`
                 ])
             ],
@@ -2901,17 +2946,23 @@ bot.action('provider:add', async (ctx) => {
     try {
         await ctx.answerCbQuery();
     } catch {}
-    providerDrafts.set(String(ctx.chat.id), {});
-    chatSteps.set(String(ctx.chat.id), 'provider_name');
-    const text = `<b>➕ Add AI Provider</b>
-
-Kirim nama provider.
-Contoh: <code>Maika Gateway</code>
-
-/cancel untuk membatalkan.`;
-    return safeReply(ctx, text, {
-        parse_mode: 'HTML'
-    });
+    return startProviderAdd(ctx);
+});
+bot.action(/^provider:format:(openai|anthropic)$/, async (ctx) => {
+    if (!isOwner(ctx)) return;
+    try {
+        await ctx.answerCbQuery();
+    } catch {}
+    return continueProviderAdd(ctx, ctx.match[1]);
+});
+bot.action('provider:cancel_add', async (ctx) => {
+    if (!isOwner(ctx)) return;
+    chatSteps.delete(String(ctx.chat.id));
+    providerDrafts.delete(String(ctx.chat.id));
+    try {
+        await ctx.answerCbQuery('Dibatalkan');
+    } catch {}
+    return safeReply(ctx, '🛑 Penambahan provider dibatalkan.');
 });
 bot.action('provider:list', async (ctx) => {
     if (!isOwner(ctx)) return;
@@ -2942,7 +2993,7 @@ bot.action('provider:list', async (ctx) => {
             intro: 'Pilih provider untuk melihat model dan pengaturan.',
             rows: items.map((item) => [
                 escHtml(item.name),
-                `<code>${escHtml(item.id)}</code> · ${item.models.length} model`
+                `<code>${escHtml(item.id)}</code> · ${providerFormatLabel(item.apiFormat)} · ${item.models.length} model`
             ]),
             buttons: rows
         })
@@ -2994,6 +3045,8 @@ bot.action(/^provider:detail:([a-zA-Z0-9_-]+)(?::(\d+))?$/, async (ctx) => {
             title: `🔌 ${escHtml(item.name)}`,
             rows: [
                 ['ID', `<code>${escHtml(item.id)}</code>`],
+                ['Format API', providerFormatLabel(item.apiFormat)],
+                ['Base URL', `<code>${escHtml(item.baseURL)}</code>`],
                 ['Models', `<code>${item.models.length} model</code>`],
                 ['Halaman', `<code>${page}/${totalPages}</code>`]
             ],
@@ -3114,6 +3167,7 @@ bot.action(/^provider:choose:([a-zA-Z0-9_-]+):(\d+)$/, async (ctx) => {
         } catch {}
         const text = `✅ Model global diubah
 Provider: <b>${escHtml(selected.providerName)}</b>
+Format: <b>${providerFormatLabel(selected.apiFormat)}</b>
 Model: <code>${escHtml(selected.model)}</code>`;
         return safeReply(ctx, text, {
             parse_mode: 'HTML'
@@ -4415,13 +4469,21 @@ bot.on('text', async (ctx, next) => {
             }
         } else {
             const draft = providerDrafts.get(chatId) || {};
+            if (providerStep === 'provider_format') {
+                const typed = trimmed.toLowerCase();
+                if (typed.includes('anthropic')) return continueProviderAdd(ctx, 'anthropic');
+                if (typed.includes('openai')) return continueProviderAdd(ctx, 'openai');
+                return startProviderAdd(ctx);
+            }
             if (providerStep === 'provider_name') {
                 draft.name = trimmed.slice(0, 60);
                 providerDrafts.set(chatId, draft);
                 chatSteps.set(chatId, 'provider_base_url');
                 return safeReply(
                     ctx,
-                    '🌐 Kirim Base URL API. Contoh: <code>https://maikaverse.cv/v1</code>',
+                    draft.apiFormat === 'anthropic'
+                        ? '🌐 Kirim Base URL Anthropic. Contoh: <code>https://zakkistore.id/api/ai/anthropic</code>'
+                        : '🌐 Kirim Base URL API. Contoh: <code>https://maikaverse.cv/v1</code>',
                     {
                         parse_mode: 'HTML'
                     }
@@ -4460,6 +4522,7 @@ bot.on('text', async (ctx, next) => {
                         name: draft.name,
                         baseURL: draft.baseURL,
                         apiKey: draft.apiKey,
+                        apiFormat: draft.apiFormat || 'openai',
                         models: []
                     });
                     draft.providerId = created.id;
@@ -4480,6 +4543,7 @@ bot.on('text', async (ctx, next) => {
                                 : '';
                         const text = `✅ Provider <b>${escHtml(created.name)}</b> tersimpan.
 ID: <code>${escHtml(created.id)}</code>
+Format: <b>${providerFormatLabel(created.apiFormat)}</b>
 
 <b>Model Ditemukan (${result.models.length})</b>
 ${list}${more}
@@ -4491,7 +4555,7 @@ Kirim satu Model ID yang ingin dijadikan model global aktif.`;
                     }
                     return safeReply(
                         ctx,
-                        `⚠️ Provider tersimpan, tetapi daftar model otomatis gagal diambil.
+                        `⚠️ Provider tersimpan (format ${providerFormatLabel(created.apiFormat)}), tetapi daftar model otomatis gagal diambil.
 ${esc(result.error)}
 
 Kirim Model ID secara manual untuk mengaktifkannya.`,
@@ -4515,6 +4579,7 @@ Kirim Model ID secara manual untuk mengaktifkannya.`,
                         ctx,
                         `🎉 <b>Provider berhasil diaktifkan!</b>
 Provider: <b>${escHtml(selected.providerName)}</b>
+Format: <b>${providerFormatLabel(selected.apiFormat)}</b>
 Model global: <code>${escHtml(selected.model)}</code>
 
 Semua pengguna akan memakai model ini saat bot dalam mode Public.`,
